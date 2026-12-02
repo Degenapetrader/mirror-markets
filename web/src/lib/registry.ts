@@ -1,11 +1,12 @@
 /**
- * Market -> Polymarket mapping. First the build-time snapshot
- * (../shared/registry.json), then mirror memos found on chain (cached in
- * localStorage: a market's mapping never changes).
+ * Market -> Polymarket mapping. First the snapshot shipped with the site
+ * (src/snapshot/registry.json, a copy of ../shared/registry.json made by
+ * `npm run snapshot`), then mirror memos found on chain for newer markets
+ * (cached in localStorage: a market's mapping never changes).
  */
 import { parseMirror, type Mirror } from "./memo";
 
-const files = import.meta.glob<unknown>("../../../shared/registry.json", {
+const files = import.meta.glob<unknown>("../snapshot/registry.json", {
   eager: true,
   import: "default",
 });
@@ -25,7 +26,7 @@ function loadSnapshot(): Map<string, Mirror> {
   return out;
 }
 
-/** Build-time snapshot from shared/registry.json (may be empty). */
+/** Snapshot shipped with the site (may be empty). */
 export const SNAPSHOT = loadSnapshot();
 
 const CACHE_KEY = "pricekeeper.mirrors.v1";
@@ -55,6 +56,11 @@ export function rememberMirror(m: Mirror) {
   } catch {
     // storage full or blocked: the memory copy still works this session
   }
+}
+
+/** Every mapping known without the chain: the snapshot plus memos cached in this browser. */
+export function knownMirrors(): Mirror[] {
+  return [...new Map([...chainMirrors, ...SNAPSHOT]).values()];
 }
 
 /** Registry entry first (it carries `status`), then the chain memo. */

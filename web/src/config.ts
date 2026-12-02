@@ -3,7 +3,8 @@
  *
  * Sources, first match wins:
  *   1. VITE_KEEPER_WALLET / VITE_RPC_URL (env, for local testing)
- *   2. ../shared/config.json (written by the keeper; imported at build time)
+ *   2. src/snapshot/config.json (copy of ../shared/config.json, written by the
+ *      keeper; refreshed by `npm run snapshot`, imported at build time)
  *   3. the fallback constants below
  *
  * Devnet only: a non-devnet RPC or collateral mint is refused here (and the
@@ -45,7 +46,7 @@ export const GAP_OK_PTS = 1;
 export const GAP_WIDE_PTS = 3;
 
 type SharedConfig = { keeperWallet?: unknown; rpc?: unknown; rpcUrl?: unknown; usdcMint?: unknown };
-const sharedFiles = import.meta.glob<SharedConfig>("../../shared/config.json", {
+const sharedFiles = import.meta.glob<SharedConfig>("./snapshot/config.json", {
   eager: true,
   import: "default",
 });

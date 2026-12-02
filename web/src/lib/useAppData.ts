@@ -31,7 +31,7 @@ import {
 import { gapPts } from "./format";
 import type { Mirror } from "./memo";
 import { marketState } from "./pmMath";
-import { lookupMirror } from "./registry";
+import { knownMirrors, lookupMirror } from "./registry";
 
 export type MarketStatus = "opening" | "aligning" | "tracking" | "waiting" | "settled" | "manual";
 
@@ -185,22 +185,84 @@ export function useAppData(owner: PublicKey | null) {
         return undefined;
       }
     };
+    const finish = () => {
+      setUpdatedAt(Date.now());
+      setNow(Date.now() / 1000);
+      setRateLimited(limited);
+      setError(lastErr);
+      return limited;
+    };
 
-    if (!devnetOk.current) {
-      const ok = await attempt(checkDevnet);
-      if (ok === false) {
-        setPhase("blocked");
-        setBlockedReason("Refusing to run: the configured RPC is not Solana devnet.");
-        return false;
-      }
-      if (ok !== true) {
-        // One small call: retry at the normal pace rather than backing off before anything is shown.
-        setRateLimited(limited);
-        setError(lastErr);
-        return false;
-      }
-      devnetOk.current = true;
+    // ---- Polymarket (another host): start at once with every token/slug already known,
+    // then again for any learned during this refresh. Never waits on the chain.
+    const pmDone: Promise<void>[] = [];
+    const tickMids = new Map<string, number>();
+    const pmAsked = new Set<string>();
+    const askPolymarket = (mirrors: (Mirror | null | undefined)[]) => {
+      const tokens = mirrors.map((m) => m?.pm.token).filter((t): t is string => !!t && !pmAsked.has(t));
+      tokens.forEach((t) => pmAsked.add(t));
+      if (tokens.length)
+        pmDone.push(
+          fetchMidpoints(tokens).then(
+            (m) => {
+              m.forEach((v, k) => tickMids.set(k, v));
+              setMids(new Map(tickMids));
+              setPmStatus("ok");
+            },
+            () => setPmStatus("unavailable"),
+          ),
+        );
+      // Questions for new slugs: once each (cached), retried after 10 min if missing.
+      const slugs = [
+        ...new Set(mirrors.map((m) => m?.pm.slug).filter((s): s is string => !!s && !titlesRef.current.has(s))),
+      ].filter((s) => Date.now() - (titleTried.current.get(s) ?? 0) > 10 * 60_000);
+      slugs.forEach((s) => titleTried.current.set(s, Date.now()));
+      if (slugs.length)
+        pmDone.push(
+          fetchPolymarketTitles(slugs).then(
+            (found) => {
+              if (!found.size) return;
+              setTitles((prev) => {
+                const next = new Map([...prev, ...found]);
+                try {
+                  localStorage.setItem(TITLES_KEY, JSON.stringify([...next].slice(-200)));
+                } catch {
+                  // storage blocked: memory only
+                }
+                return next;
+              });
+            },
+            () => undefined,
+          ),
+        );
+    };
+    const rowMirrors = (rows: MarketRow[]) => rows.map((r) => lookupMirror(r.pubkey));
+    // First refresh: all mirrors known so far (snapshot + chain memos cached in this browser).
+    askPolymarket(rowsRef.current.length ? rowMirrors(rowsRef.current) : knownMirrors());
+
+    // ---- Chain reads. The devnet check runs alongside the first reads; nothing is shown until it passes.
+    const devnetP = devnetOk.current ? Promise.resolve(true) : attempt(checkDevnet);
+    const marketsP = keeper ? attempt(() => fetchKeeperMarkets(keeper)) : Promise.resolve(undefined);
+    // Status/mirror memos older than the feed window: one history read per page load.
+    const historyP =
+      keeper && !historyRead.current
+        ? attempt(() => scanKeeperHistory(keeper).then(() => true))
+        : Promise.resolve(undefined);
+    const feedP = keeper ? attempt(() => fetchKeeperFeed(keeper)) : Promise.resolve(undefined);
+
+    const ok = await devnetP;
+    if (ok === false) {
+      setPhase("blocked");
+      setBlockedReason("Refusing to run: the configured RPC is not Solana devnet.");
+      return false;
     }
+    if (ok !== true) {
+      // Not verified yet (one small call): retry at the normal pace, show nothing meanwhile.
+      await Promise.allSettled([marketsP, historyP, feedP, ...pmDone]);
+      finish();
+      return false;
+    }
+    devnetOk.current = true;
 
     if (!keeper) {
       setPhase("no-keeper");
@@ -209,99 +271,64 @@ export function useAppData(owner: PublicKey | null) {
         const w = await attempt(() => fetchWallet(o, []));
         if (w) setWallet(w);
       }
-      setUpdatedAt(Date.now());
-      setRateLimited(limited);
-      setError(lastErr);
-      return limited;
+      await Promise.allSettled(pmDone);
+      return finish();
     }
 
-    const marketRows = await attempt(() => fetchKeeperMarkets(keeper));
+    const marketRows = await marketsP;
     const current = marketRows ?? rowsRef.current;
-    if (marketRows) setRows(marketRows);
+    if (marketRows) {
+      setRows(marketRows);
+      setPhase("ready");
+    } else setPhase((p) => (p === "ready" ? p : "loading"));
+    askPolymarket(rowMirrors(current));
 
+    // Groups and the wallet need the market list; both run in parallel.
     const groupKeys = [...new Set(current.map((r) => r.group).filter((g): g is string => !!g))];
-    const pmTokens = current
-      .map((r) => lookupMirror(r.pubkey)?.pm.token)
-      .filter((t): t is string => !!t);
+    const o = ownerRef.current;
+    const sideP = Promise.all([
+      attempt(() => fetchGroups(groupKeys)).then((g) => g && setGroups(g)),
+      o ? attempt(() => fetchWallet(o, current)).then((w) => w && setWallet(w)) : undefined,
+    ]);
 
-    // Polymarket is another host: fetch it alongside the chain reads.
-    const pmPromise = pmTokens.length
-      ? fetchMidpoints(pmTokens).then(
-          (m) => {
-            setMids(m);
-            setPmStatus("ok");
-          },
-          () => setPmStatus("unavailable"),
-        )
-      : Promise.resolve();
+    // Feed and history land separately; each may carry status memos and map more markets
+    // (mirror memos): show and price them as soon as each arrives, not next refresh.
+    const learned = () => {
+      setStatusRev(liveStatusRev());
+      setMirrorTick((n) => n + 1);
+      askPolymarket(rowMirrors(current));
+    };
+    await Promise.all([
+      feedP.then((f) => {
+        if (!f) return;
+        setFeed(f);
+        setFeedLoaded(true);
+        learned();
+      }),
+      historyP.then((h) => {
+        if (!h) return;
+        historyRead.current = true;
+        learned();
+      }),
+    ]);
 
-    // Questions for new slugs: once each (cached), retried after 10 min if missing.
-    const slugs = current
-      .map((r) => lookupMirror(r.pubkey)?.pm.slug)
-      .filter((s): s is string => !!s && !titlesRef.current.has(s))
-      .filter((s) => Date.now() - (titleTried.current.get(s) ?? 0) > 10 * 60_000);
-    const titlePromise = slugs.length
-      ? fetchPolymarketTitles(slugs).then(
-          (found) => {
-            slugs.forEach((s) => titleTried.current.set(s, Date.now()));
-            if (!found.size) return;
-            setTitles((prev) => {
-              const next = new Map([...prev, ...found]);
-              try {
-                localStorage.setItem(TITLES_KEY, JSON.stringify([...next].slice(-200)));
-              } catch {
-                // storage blocked: memory only
-              }
-              return next;
-            });
-          },
-          () => slugs.forEach((s) => titleTried.current.set(s, Date.now())),
-        )
-      : Promise.resolve();
-
-    const g = await attempt(() => fetchGroups(groupKeys));
-    if (g) setGroups(g);
-
-    // Status memos older than the feed window: one history read per page load.
-    if (!historyRead.current && (await attempt(() => scanKeeperHistory(keeper))) !== undefined)
-      historyRead.current = true;
-
-    const f = await attempt(() => fetchKeeperFeed(keeper));
-    if (f) {
-      setFeed(f);
-      setFeedLoaded(true);
-    }
-    setStatusRev(liveStatusRev());
-
-    // Markets newer than the registry snapshot: read their mirror memo (1 per refresh).
+    // Markets still unmapped (older than the history read): read their mirror memo, 1 per refresh.
     const unmapped = current.filter((r) => {
       if (lookupMirror(r.pubkey)) return false;
       const missAt = missTimes.current.get(r.pubkey);
       return !missAt || Date.now() - missAt > 5 * 60_000;
     });
-    let found = false;
     for (const r of unmapped.slice(0, 1)) {
       const m = await attempt(() => findMirrorOnChain(r.pubkey));
-      if (m) found = true;
-      else if (m === null) missTimes.current.set(r.pubkey, Date.now());
-    }
-    if (found) setMirrorTick((n) => n + 1);
-
-    const o = ownerRef.current;
-    if (o) {
-      const w = await attempt(() => fetchWallet(o, current));
-      if (w) setWallet(w);
+      if (m) {
+        setMirrorTick((n) => n + 1);
+        askPolymarket([m]);
+      } else if (m === null) missTimes.current.set(r.pubkey, Date.now());
     }
 
-    await pmPromise;
-    await titlePromise;
-    if (marketRows) setPhase("ready");
-    else setPhase((p) => (p === "ready" ? p : "loading"));
-    setUpdatedAt(Date.now());
-    setNow(Date.now() / 1000);
-    setRateLimited(limited);
-    setError(lastErr);
-    return limited;
+    await sideP;
+    await Promise.allSettled(pmDone);
+    return finish();
   }, [keeper]);
 
   // The poll loop.

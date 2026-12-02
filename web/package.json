@@ -4,7 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "snapshot": "node scripts/snapshot.mjs",
+    "predev": "node scripts/snapshot.mjs",
     "dev": "vite",
+    "prebuild": "node scripts/snapshot.mjs",
     "build": "tsc --noEmit -p . && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p ."

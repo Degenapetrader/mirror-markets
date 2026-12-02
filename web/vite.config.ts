@@ -10,10 +10,6 @@ export default defineConfig({
     // or `PublicKey instanceof` checks break.
     dedupe: ["@solana/web3.js", "@anchor-lang/core", "@solana/spl-token"],
   },
-  server: {
-    // ../shared (config.json, registry.json) is imported at build time.
-    fs: { allow: [".."] },
-  },
   build: {
     target: "es2022",
     chunkSizeWarningLimit: 2000,

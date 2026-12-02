@@ -1,0 +1,10 @@
+{
+  "binary": [
+    {"slug": "will-google-have-the-best-ai-model-at-the-end-of-december-2026"},
+    {"slug": "h100-average-rental-price-in-december-2026-above-3pt00"},
+    {"slug": "will-crude-oil-reach-a-new-all-time-high-by-march-31-2027"},
+    {"slug": "jensen-huang-announced-resignation-or-removal-again-by-december-31-2027"}
+  ],
+  "group": [{"eventSlug": "fed-decision-in-january-20260729233815502", "maxLegs": 5}],
+  "daily": [{"asset": "BTC"}, {"asset": "ETH"}, {"asset": "SOL"}]
+}

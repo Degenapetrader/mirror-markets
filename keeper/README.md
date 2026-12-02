@@ -1,0 +1,82 @@
+# Pricekeeper
+
+Pricekeeper mirrors Polymarket odds into Solana devnet pm-AMM pools. Its wallet creates and funds markets, trades the pools toward their references, recovers collateral, and settles final results. Polymarket access uses public Gamma and CLOB reads and a market-data WebSocket. The only external POST outside Solana RPC is the optional devnet faucet script.
+
+## Run on Windows
+
+Use Node 22 LTS with native TypeScript stripping and the installed dependencies. Run these commands in PowerShell. For a new wallet, run the setup once. The keypair file is created exclusively outside the checkout. Protect it with your user account's filesystem permissions.
+
+```powershell
+Set-Location 'C:\Users\Administrator\Desktop\OSS\hackathon\pricekeeper\keeper'
+if (!(Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
+$env:KEEPER_KEYPAIR = Join-Path $env:USERPROFILE '.pricekeeper-devnet.keypair.json'
+if (!(Test-Path -LiteralPath $env:KEEPER_KEYPAIR)) {
+  node --experimental-strip-types scripts/new-wallet.ts $env:KEEPER_KEYPAIR
+}
+```
+
+For a live dry run, set the following environment variable in the same shell. Stop with Ctrl+C. A dry run reads the live feeds and chain, prints JSON decisions and leaves the public snapshots and transaction journal untouched. For a new market it can preview initialization and seeding. Alignment and claims need a pool account to quote.
+
+```powershell
+$env:DRY_RUN = 'true'
+npm.cmd start
+```
+
+For a real run, fund the same dedicated devnet wallet and switch modes. The faucet prints its response. Check that it succeeded and that the wallet can cover rent and the configured seeds before starting.
+
+```powershell
+node --experimental-strip-types --env-file=.env scripts/fund.ts
+$env:DRY_RUN = 'false'
+npm.cmd start
+```
+
+Use one live writer per wallet on one host. The keeper takes a local writer lock for that wallet. Keep its `.keeper-state.json` when restarting or moving it. This file accounts for committed mUSDC and pending transaction signatures. Preserve it together with the registry. Missing accounting blocks new spending on an existing mirror.
+
+## Choose markets
+
+Edit [mirrors.json](mirrors.json). The daily list includes BTC, ETH and SOL. The binary and group lists are initially empty. Supply verified market slugs for binary entries and a Gamma event slug for each group. A binary entry has the shape `{"slug":"<market-slug>"}`. A group entry has the shape `{"eventSlug":"<event-slug>","maxLegs":8}`.
+
+A group uses the complete negative-risk event, with a common end time and a distinct condition ID for every outcome. Events exceeding `maxLegs` are skipped because omitting a possible winner would break pricing and settlement. Daily slugs use the closing date in New York and roll at noon Eastern. The keeper checks the current and next daily contracts. Up maps to YES, including when Gamma lists Down first. The slug and rollover rules are in EVPOLY `src/main.rs` lines 26070–26087 and 27234–27268.
+
+## Configuration
+
+The defaults are recorded in [.env.example](.env.example). Paths for the mirrors and registry are relative to the repository root. Currency settings are human mUSDC. Quotes and on-chain instructions use integer micro-USDC or outcome-token base units.
+
+| Setting | Purpose and default |
+| --- | --- |
+| RPC_URL | Official Solana devnet HTTPS RPC. An alternative HTTPS host must identify devnet in its hostname and return the same genesis hash as the official endpoint. |
+| PROGRAM_ID, USDC_MINT | pm-AMM program and devnet mUSDC from PLAN.md. Startup requires both deployment addresses to match. |
+| KEEPER_KEYPAIR | External wallet JSON path. Defaults to `.pricekeeper-devnet.keypair.json` in the home directory. |
+| LOOP_SECS | Target interval between loop starts, 15 seconds. Each loop finishes before the next starts. |
+| USDC_TRADE_GAP_PTS, FREE_SWAP_GAP_PTS | Minimum gaps in probability points, 3.0 for paid buys and 0.75 for outcome swaps. |
+| TARGET_BAND_PTS | Stop 0.5 probability points short of the reference. |
+| MAX_TRADE_USDC, MAX_MARKET_EXPOSURE_USDC | Maximum per swap and net capital committed per market, 25 and 150 mUSDC. |
+| SEED_LIQUIDITY_USDC | Initial standalone deposit or full follow-up group deposit, 100 mUSDC per pool. |
+| GROUP_OPEN_SEED_USDC, ALIGN_MAX_USDC | Equal-price opening deposit and cumulative opening buy budget, 5 and 40 mUSDC per leg. |
+| MAX_SPREAD, STALE_PRICE_SECS | Maximum YES ask minus bid in probability units, 0.06. Maximum upstream book age, 120 seconds. |
+| MIRRORS_FILE, REGISTRY_FILE | `keeper/mirrors.json` selects markets. `shared/registry.json` publishes mappings and statuses. |
+| DRY_RUN | Defaults to false. Set true to log decisions without signing or sending. |
+
+See the [keeper/web contract and devnet addresses](../PLAN.md).
+
+## Decisions and settlement
+
+- The keeper uses a fresh WebSocket top of book when available. During startup, disconnects, or stale updates it computes the midpoint from the timestamped REST book. One-sided, crossed, stale, future-dated, or overly wide books cannot authorize a swap.
+- A standalone mirror opens at the midpoint rounded to basis points and clamped to the program's 100-9900 bps range. Creation requires more than 300 seconds to expiry because the on-chain check is strict. The registry records the deterministic PDA as `opening` before submission. Each initialization carries the mapping and creation-action memos. The keeper resumes missing opening steps from chain state.
+- During tracking, the keeper first tries a fee-free swap using the overpriced outcome in its wallet. A paid buy must clear the USDC gap threshold. Integer bisection finds the largest input whose quoted post-swap odds stay on the permitted side of the target. The minimum output enforces both the 99% quote floor and the output boundary at the reference price for the observed liquidity. The keeper checks the book again immediately before submission. Quotes describe the expected execution at the observed state. Other traders and elapsed time can change the actual fill.
+- Exposure counts seed deposits and gross USDC buy inputs, less confirmed pair redemptions and winnings, with a floor of zero. Inventory swaps commit no additional USDC and value each input token at its maximum payout for the per-trade cap. A pending send reserves its market until confirmation or a historical lookup covering a finalized slot past blockhash expiry. If the RPC has pruned the submission slot, the keeper conservatively retains any possible debit.
+- Group legs open at the program's equal seed odds. While aligning, paid buys bypass the tracking threshold and respect the normal trade cap, the remaining cumulative alignment budget and the capital reserved for the follow-up deposit. Once every leg and the group sum are within `TARGET_BAND_PTS + 0.5` points of their respective reference values, the keeper deposits full liquidity at the existing odds. Confirmed LP deposit amounts prevent a repeat after interruption. The group then enters tracking. Group trade memos include the observed and expected sum of YES prices. Price quality and budgets can keep a group aligning across ticks.
+- LP residual claims and matched-pair redemptions each require at least one mUSDC of value. After a residual claim, the keeper reads balances at or beyond the confirmation slot before redeeming settled outcomes.
+- An expired market needs a closed Gamma market and the exact strings `["1","0"]` or `["0","1"]`. A supplied UMA status must be `resolved`. Without UMA status, the keeper waits until Gamma’s `closedTime` is at least two hours old. Only final ambiguous results enter manual status. A group needs exactly one YES winner among all final legs. The keeper records that leg on the group and cascades the result to each slot before claiming.
+- Every transaction carries an SPL Memo. Confirmation uses `confirmed`. A definite failed transaction can be attempted once more if a fresh blockhash is available. An uncertain submission is reconciled by signature before another decision. A market error appears in the JSON-lines log and the loop proceeds.
+
+The first real run publishes the public key in [shared/config.json](../shared/config.json). Market records and statuses are written by temporary-file rename in [shared/registry.json](../shared/registry.json). The signing key stays in the external wallet file.
+
+## Offline checks and sources
+
+```powershell
+npm.cmd run typecheck
+npm.cmd test
+```
+
+Tests use synthetic Gamma/CLOB fixtures, the installed SDK builders and mocked chain responses. The SDK and the vendored quote math are MIT-licensed. The PR #7 subset retains the upstream license in [shared/quote.ts](../shared/quote.ts). The SDK's group flow, instruction arguments and units are documented in its [installed API reference](node_modules/@pm-amm/sdk/llms.txt).

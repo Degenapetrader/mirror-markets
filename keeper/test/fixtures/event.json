@@ -1,0 +1,8 @@
+{
+  "slug": "fixture-final",
+  "title": "Who wins the fixture final?",
+  "markets": [
+    {"slug":"fixture-a","question":"Will A win?","groupItemTitle":"Team A","outcomes":"[\"Yes\",\"No\"]","clobTokenIds":"[\"101\",\"102\"]","conditionId":"fixture-cond-a","endDate":"2026-12-31T18:00:00Z","closed":false,"outcomePrices":"[\"0.59\",\"0.41\"]","negRisk":true,"events":[{"slug":"fixture-final"}]},
+    {"slug":"fixture-b","question":"Will B win?","groupItemTitle":"Team B","outcomes":["No","Yes"],"clobTokenIds":["201","202"],"conditionId":"fixture-cond-b","endDate":"2026-12-31T18:00:00Z","closed":true,"outcomePrices":["0","1"],"umaResolutionStatus":"resolved","negRisk":true}
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "asset_id":"101","timestamp":"1796212800000","event_type":"book",
+  "bids":[{"price":"0.55","size":"12"},{"price":"0.58","size":"8"},{"price":"0.63","size":"0"}],
+  "asks":[{"price":"0.61","size":"3"},{"price":"0.60","size":"9"}]
+}

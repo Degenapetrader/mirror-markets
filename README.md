@@ -4,6 +4,8 @@
 [pm-AMM](https://github.com/sparkfun-labs/pm-amm) pools on Solana devnet. It keeps every pool at Polymarket's live
 odds and settles each market from Polymarket's final result.
 
+**Live:** https://mirror-markets.vercel.app · **Demo video (70 s):** https://mirror-markets.vercel.app/demo.mp4
+
 Built for the Solana *Perps and Prediction Markets* hackathon (December 2026). Devnet only: the money is mock USDC,
 and Polymarket is only ever read, never traded.
 

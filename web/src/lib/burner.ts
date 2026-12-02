@@ -3,8 +3,8 @@
  * wallet extension and no devnet setup.
  *
  * Copied from sparkfun-labs/pm-amm, examples/burner-wallet/burner.ts (branch
- * pr-6, the fixed version), MIT License, Copyright (c) sparkfun-labs/pm-amm
- * contributors. Changes: the devnet constants come from ../config (one config
+ * pr-6, the fixed version), MIT License, Copyright (c) 2026 MattDgn (full
+ * notice in ./pmMath.ts). Changes: the devnet constants come from ../config (one config
  * module), concurrent `ensureFunded` calls for the same wallet share one
  * faucet request, and `sponsorBurner` (fee SOL from this app's /api/sponsor).
  *

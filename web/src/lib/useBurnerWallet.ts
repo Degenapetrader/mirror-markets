@@ -2,7 +2,7 @@
  * React hook: a funded devnet burner wallet + a signing pm-AMM client.
  *
  * Copied from sparkfun-labs/pm-amm, examples/burner-wallet/useBurnerWallet.ts
- * (branch pr-6), MIT License, Copyright (c) sparkfun-labs/pm-amm contributors.
+ * (branch pr-6), MIT License, Copyright (c) 2026 MattDgn (full notice in ./pmMath.ts).
  * Changes: `enabled` flag (wait for the devnet check), a `fund()` retry,
  * `setBalances` so the app's own poll can update balances, and fee SOL from
  * /api/sponsor right after the faucet funds the wallet (or on retry) while it

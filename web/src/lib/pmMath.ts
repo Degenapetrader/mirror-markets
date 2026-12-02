@@ -1,15 +1,39 @@
 /**
  * Exact pm-AMM swap quotes (all directions, 2% fee included) and market state
- * with reserves rescaled to now.
+ * accrued to now.
  *
- * Copied from sparkfun-labs/pm-amm upstream PR #7
- * (packages/sdk/src/math.ts: marketState, quoteSwap, minOutput and the curve
- * helpers they use), MIT License, Copyright (c) sparkfun-labs/pm-amm
- * contributors. Source snapshot: ../../shared/pr7-math.reference.ts.
- * Unchanged except: unused helpers dropped, `i80f48ToNumber`, `phi`,
- * `capitalPhi`, `findXFromY`, `findYFromX` kept verbatim.
+ * Copied from sparkfun-labs/pm-amm upstream PR #7 (packages/sdk/src/math.ts:
+ * marketState, quoteSwap, minOutput and the curve helpers they use); source
+ * snapshot ../../shared/pr7-math.reference.ts. Changes: unused helpers dropped;
+ * `marketState` accrues like the program (accrual.rs: with time elapsed since
+ * lastAccrualTs, both reserves are rebuilt from the price clamped to
+ * 0.0001..0.9999 at the new effective liquidity; at and after expiry effective
+ * liquidity and reserves are zero), as in ../../shared/quote.ts; `quoteSwap`
+ * refuses a market with zero effective liquidity; `inversePhi` added.
  *
  * Float64, for display and minOutput sizing only; the program is the authority.
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 MattDgn
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
  */
 
 /** Q64.64 (BN or bigint) to a JS number without losing the high bits. */
@@ -84,7 +108,7 @@ export interface MarketLike {
 }
 
 export interface MarketState {
-  /** YES / NO reserves rescaled to `now` (raw 6-dp units). */
+  /** YES / NO reserves accrued to `now` (raw 6-dp units; zero at expiry). */
   x: number;
   y: number;
   lEff: number;
@@ -99,24 +123,53 @@ export interface MarketState {
 
 const nowSecs = () => Math.floor(Date.now() / 1000);
 
+/** Inverse standard normal CDF by bisection (accurate to ~1e-15 on 0.0001..0.9999). */
+export function inversePhi(price: number): number {
+  let lo = -6,
+    hi = 6;
+  for (let i = 0; i < 52; i++) {
+    const z = (lo + hi) / 2;
+    if (capitalPhi(z) < price) lo = z;
+    else hi = z;
+  }
+  return (lo + hi) / 2;
+}
+
+/** pm_math::PRICE_LOWER_BOUND / PRICE_UPPER_BOUND */
+const PRICE_MIN = 0.0001;
+const PRICE_MAX = 0.9999;
+
 /**
  * A market's state as the program sees it at `now`.
  *
  * Stored reserves date from `lastAccrualTs`, and every swap accrues first
- * (L_eff = L_0·√(T−t) shrinks, and reserves with it), so they are rescaled by
- * L_eff(now) / L_eff(lastAccrual).
+ * (L_eff = L_0·√(T−t) shrinks). Like accrual.rs, when time has passed since
+ * the last accrual both reserves are rebuilt from the stored price (clamped to
+ * 0.0001..0.9999) at the new L_eff; at and after expiry L_eff and the reserves
+ * are zero.
  */
 export function marketState(m: MarketLike, now = nowSecs()): MarketState {
   const endTs = m.endTs.toNumber();
+  const lastTs = m.lastAccrualTs.toNumber();
   const lZero = i80f48ToNumber(m.lZero);
   const secondsLeft = Math.max(endTs - now, 0);
-  const lEff = lZero * Math.sqrt(Math.max(endTs - now, 1));
-  const lLast = lZero * Math.sqrt(Math.max(endTs - m.lastAccrualTs.toNumber(), 1));
+  const lEff = lZero * Math.sqrt(secondsLeft);
+  const lLast = lZero * Math.sqrt(Math.max(endTs - lastTs, 1));
   const scale = lLast > 0 ? lEff / lLast : 0;
-  const x = i80f48ToNumber(m.reserveYes) * scale;
-  const y = i80f48ToNumber(m.reserveNo) * scale;
+  const storedX = i80f48ToNumber(m.reserveYes);
+  const storedY = i80f48ToNumber(m.reserveNo);
+  const storedPrice = lLast > 0 ? capitalPhi((storedY - storedX) / lLast) : 0.5;
+  let x = storedX * scale;
+  let y = storedY * scale;
+  if (lEff > 0 && !m.resolved && now > lastTs) {
+    const p = Math.max(PRICE_MIN, Math.min(PRICE_MAX, storedPrice));
+    const z = inversePhi(p);
+    y = lEff * (z * p + phi(z));
+    x = y - lEff * z;
+  }
   const winner = m.winningSide === 1 ? "yes" : m.winningSide === 2 ? "no" : null;
-  const price = winner ? (winner === "yes" ? 1 : 0) : lEff > 0 ? capitalPhi((y - x) / lEff) : 0.5;
+  // Display price: from the reserves while there is liquidity; the last pool price once expired.
+  const price = winner ? (winner === "yes" ? 1 : 0) : lEff > 0 ? capitalPhi((y - x) / lEff) : storedPrice;
   return {
     x,
     y,
@@ -186,6 +239,7 @@ export function quoteSwap(
 ): SwapQuote {
   const s = marketState(m, now);
   if (s.resolved || s.expired) throw new Error("market is resolved or expired: no swaps");
+  if (!(s.lEff > 0)) throw new Error("zero effective liquidity: no swaps");
   const usdcIn = direction === "usdcToYes" || direction === "usdcToNo";
   const usdcOut = direction === "yesToUsdc" || direction === "noToUsdc";
   const feeIn = usdcIn ? Math.floor((amountIn * SWAP_FEE_BPS_MATH) / 10_000) : 0;

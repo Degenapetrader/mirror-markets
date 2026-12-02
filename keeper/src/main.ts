@@ -114,7 +114,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
       log("swap_quote",{m:e.m,direction:t.direction,amountIn:t.amountIn,minOutput:t.minOutput});
       return {memo:action("trade",e.m,why,group?.rawRef ?? latest.mid,t.pool,t.quote.priceAfter),ixs:[...ch.atas(key,true),ix],
         cost:t.free ? 0 : t.amountIn,align:aligning && !t.free ? t.amountIn : 0,
-        validUntil:Math.min(current.endTs.toNumber()*1000,(group?.oldest ?? latest.time)+c.staleSecs*1000)};
+        validUntil:Math.min(current.endTs.toNumber()*1000,(group?.oldest ?? latest.observedAt)+c.staleSecs*1000)};
     };
     await ch.send(action("trade",e.m,preview.reason,price.mid,preview.trade.pool,preview.trade.quote.priceAfter),[],{prepareSwap});
     return true;
@@ -236,7 +236,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     type Refs=Awaited<ReturnType<typeof references>>;
     const forLeg=(i:number,verify?: (latest:Refs)=>Promise<void>)=>async()=>{
       const latest=await references(); await verify?.(latest);
-      return {price:latest.targets[i],rawRef:latest.raw[i].mid,rawSum:latest.rawSum,oldest:Math.min(...latest.raw.map(p=>p.time)),
+      return {price:latest.targets[i],rawRef:latest.raw[i].mid,rawSum:latest.rawSum,oldest:Math.min(...latest.raw.map(p=>p.observedAt)),
         recheck:()=>revalidate(legs,latest.raw),sum:sum(),market:verify ? markets[i] : undefined};
     };
     let initial:Refs|undefined;
@@ -248,7 +248,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
       await guard(e.m,async()=>{
         const p = await source(e);
         if (p.closed || m!.resolved || !initial) throw new Error("Group leg closed or reference unavailable");
-        if (initial.raw.some(p=>Date.now()-p.time>c.staleSecs*500)) initial=await references();
+        if (initial.raw.some(p=>Date.now()-p.observedAt>c.staleSecs*500)) initial=await references();
         let refs=initial; ref=refs.raw[i].mid; target=refs.targets[i].mid;
         while (!ch.stopping && (!aligning || !aligned(m!,refs.targets[i]))) {
           if (!await trade(e,m!,refs.targets[i],aligning,sum(),forLeg(i)) || c.dry) break;

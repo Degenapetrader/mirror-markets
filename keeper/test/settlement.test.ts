@@ -71,7 +71,7 @@ test("closed ambiguous binary goes manual, exact final binary settles, claims re
   pm.market=async()=>({...sources[1],closed:false});
   pm.price=async()=>{throw new Error("book unavailable");};
   await track(ch,pm,r); assert.equal(decisions.at(-1),"claim accrued LP outcomes");
-  pm.price=async()=>({time:Date.now(),bid:.49,ask:.51,mid:.5});
+  pm.price=async()=>({time:Date.now(),observedAt:Date.now(),bid:.49,ask:.51,mid:.5});
   ch.account=()=>{throw new Error("sizing inputs unavailable");};
   const before=decisions.length; await track(ch,pm,r); assert.equal(decisions.length,before+1);
   assert.equal(decisions.at(-1),"claim accrued LP outcomes");

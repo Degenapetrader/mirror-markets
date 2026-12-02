@@ -36,7 +36,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   const siblingTime=Date.now()-30000;
   pm.price = async token => {
     const mid = rawScale*(token === gamma[0].token ? .7 : .3)+shift+(movedSibling && token===gamma[1].token ? .001:0);
-    return {mid,bid:mid-.01,ask:mid+.01,time:ageSibling && token===gamma[1].token?siblingTime:Date.now()};
+    return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()-1_037_000,observedAt:ageSibling && token===gamma[1].token?siblingTime:Date.now()};
   };
   let group: GroupMarketAccount | null = null;
   const markets = new Map<string,MarketAccount>(), deposits = new Map<string,number>();
@@ -227,7 +227,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   pm.price=async token=>{
     if (++bookReads<=2) {
       const mid=rawScale*(token===gamma[0].token?.65:.35);
-      return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()-c.staleSecs*500-100};
+      return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()-1_037_000,observedAt:Date.now()-c.staleSecs*500-100};
     }
     return livePrice(token);
   };

@@ -48,8 +48,9 @@ test("the WebSocket handshake has a 20 second request timeout",t=>{
   assert.throws(()=>pm.subscribe(["101"]),/intercepted handshake/);
   assert.equal(timeout,20_000);
 });
-test("boundary bid or ask invalidates the book until a fresh two-sided update",()=>{
+test("boundary bid or ask invalidates the book until a fresh two-sided update",t=>{
   const cache=new Map<string,Price>(), time=Number(book.timestamp);
+  t.mock.timers.enable({apis:["Date"],now:time});
   for (const [bid,ask] of [["0","0.01"],["0.99","1"]]) {
     const invalid={...book,timestamp:time+1,bids:[{price:bid,size:"1"}],asks:[{price:ask,size:"1"}]};
     assert.throws(()=>parseBook(invalid),/Invalid CLOB book/);
@@ -67,7 +68,8 @@ test("daily slugs use the current and next Eastern noon opening timestamps",()=>
   assert.deepEqual(dailySlugs("BTC",new Date("2026-07-01T16:00:00Z")),
     ["btc-updown-1d-1782921600","btc-updown-1d-1783008000"]);
 });
-test("book and price_change use executable top levels and upstream timestamps",()=>{
+test("book and price_change use executable top levels and upstream timestamps",t=>{
+  t.mock.timers.enable({apis:["Date"],now:Number(book.timestamp)});
   const p = parseBook(book), cache = new Map<string,Price>();
   assert.equal(p.mid,0.59); assert.equal(p.bid,0.58); assert.equal(p.ask,0.60);
   const c = {staleSecs:120,maxSpread:0.06};
@@ -75,27 +77,59 @@ test("book and price_change use executable top levels and upstream timestamps",(
   assert.match(quality({...p,ask:.65},c,p.time)!,/spread/);
   updateBooks(cache,[book]);
   const change = {event_type:"price_change",timestamp:p.time+1,price_changes:[{asset_id:"101",best_bid:"0.6",best_ask:"0.62"}]};
-  updateBooks(cache,change); updateBooks(cache,book);
+  t.mock.timers.tick(100); updateBooks(cache,change); t.mock.timers.tick(100); updateBooks(cache,book);
   assert.equal(cache.get("101")?.mid,.61);
+  assert.equal(cache.get("101")?.observedAt,p.observedAt+100);
+  updateBooks(cache,{...change,timestamp:Date.now()+5001});
+  assert.equal(cache.get("101")?.time,p.time+1);
   updateBooks(cache,{...book,timestamp:p.time+2,asks:[]}); updateBooks(cache,book);
   assert.deepEqual(cache.get("101"),{time:p.time+2});
   updateBooks(cache,{...book,timestamp:p.time+3},new Set()); assert.deepEqual(cache.get("101"),{time:p.time+2});
   assert.throws(()=>parseBook({...book,timestamp:undefined}));
 });
-test("REST uses only the timestamped book midpoint and respects invalidation and unsubscribe",async t=>{
+test("REST observes a quiet 1,037-second-old book now and respects ordering, skew and unsubscribe",async t=>{
   const pm = new Polymarket(config({})), paths: string[] = [];
-  let timestamp = String(Date.now());
+  t.mock.timers.enable({apis:["Date"],now:Number(book.timestamp)+1_037_000});
+  let timestamp = book.timestamp;
   t.mock.method(globalThis,"fetch",async (input:string, init:RequestInit)=>{
     const url = new URL(input); paths.push(url.pathname);
     assert.equal(init.method ?? "GET","GET"); assert.equal(url.searchParams.get("token_id"),"101");
     return Response.json({...book,timestamp});
   });
-  assert.equal((await pm.usable("101")).mid,.59); assert.deepEqual(paths,["/book"]);
-  timestamp=String(Date.now()-121000);
-  await assert.rejects(pm.usable("101"),/stale/);
+  const fetched=await pm.usable("101");
+  assert.equal(fetched.mid,.59); assert.equal(fetched.observedAt-fetched.time,1_037_000); assert.deepEqual(paths,["/book"]);
+  t.mock.timers.tick(120001); assert.match(quality(fetched,config({}))!,/stale/);
+  assert.equal((await pm.usable("101")).observedAt,Date.now());
+  timestamp=String(Date.now()+5000); assert.equal((await pm.usable("101")).mid,.59);
+  timestamp=String(Date.now()+5001); await assert.rejects(pm.usable("101"),/future/);
   pm.close(); // Exercise subscriptions without opening a network connection.
   pm.subscribe(["101"]);
   timestamp=String(Date.now()); await pm.usable("101");
   timestamp=String(Number(timestamp)-1); await assert.rejects(pm.usable("101"),/predates/);
   pm.subscribe([]); assert.equal((await pm.usable("101")).mid,.59);
+});
+test("PONG observes quiet WS books but cannot postpone or repeat the half-window REST check",async t=>{
+  const now=Number(book.timestamp)+1_037_000, pm=new Polymarket(config({}));
+  t.mock.timers.enable({apis:["Date"],now});
+  t.mock.method(https,"request",()=>Object.assign(new EventEmitter(),{end(){}}));
+  let reads=0, fail=false;
+  t.mock.method(globalThis,"fetch",async()=>{
+    reads++;
+    if (fail) throw new Error("REST unavailable");
+    return Response.json({...book,timestamp:now,asks:[{price:".62",size:"1"}]});
+  });
+  pm.subscribe(["101","102"]);
+  const ws=pm["socket"]!;
+  const frame=(event:unknown)=>ws.emit("message",Buffer.from(JSON.stringify(event)),false);
+  frame(book);
+  t.mock.timers.tick(30000); frame({...book,asset_id:"102"}); ws.emit("message",Buffer.from("PONG"),false);
+  assert.equal((await pm.usable("101")).observedAt,now+30000);
+  t.mock.timers.tick(29999); frame(book); assert.equal((await pm.usable("101")).mid,.59); assert.equal(reads,0);
+  t.mock.timers.tick(1); ws.emit("message",Buffer.from("PONG"),false);
+  assert.equal((await pm.usable("101")).mid,.60); assert.equal((await pm.usable("101")).mid,.60);
+  assert.equal((await pm.usable("102")).mid,.59); assert.equal(reads,1);
+  t.mock.timers.tick(60000); fail=true; await assert.rejects(pm.usable("101"),/REST unavailable/);
+  ws.emit("message",Buffer.from("PONG"),false); t.mock.timers.tick(59999);
+  await assert.rejects(pm.usable("101"),/next REST book check/); assert.equal(reads,2);
+  t.mock.timers.tick(1); fail=false; assert.equal((await pm.usable("101")).mid,.60); assert.equal(reads,3);
 });

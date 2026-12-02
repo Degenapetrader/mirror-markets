@@ -74,7 +74,7 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
     closed:false,endDate:new Date(end*1000).toISOString()});
   pm.price=async token=>{
     const mid=token.startsWith("leg") ? (outside && token==="leg-b"?.7:.55) : .5;
-    return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()};
+    return {mid,bid:mid-.01,ask:mid+.01,time:Date.now(),observedAt:Date.now()};
   };
   ch.send=async(memo,_,opts)=>{
     const prepared=await opts!.prepareDepositMemo!(), i=index(memo.m), amount=opts!.cost!;

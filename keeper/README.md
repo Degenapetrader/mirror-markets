@@ -56,7 +56,7 @@ The defaults are recorded in [.env.example](.env.example). Paths for the mirrors
 | TARGET_LIQUIDITY_USDC, TOPUP_CHUNK_USDC | Target 600 mUSDC in keeper LP deposits per tracking pool, adding at most 200 mUSDC per deposit. |
 | SEED_LIQUIDITY_USDC | Initial standalone deposit or full follow-up group deposit, 100 mUSDC per pool. |
 | GROUP_OPEN_SEED_USDC, ALIGN_MAX_USDC | Equal-price opening deposit and cumulative opening buy budget, 5 and 40 mUSDC per leg. |
-| MAX_SPREAD, STALE_PRICE_SECS | Maximum YES ask minus bid in probability units, 0.06. Maximum upstream book age, 120 seconds. |
+| MAX_SPREAD, STALE_PRICE_SECS | Maximum YES ask minus bid in probability units, 0.06. Maximum time since the keeper observed the book, 120 seconds. Quiet WebSocket books are checked over REST at half that interval. |
 | MIRRORS_FILE, REGISTRY_FILE | `keeper/mirrors.json` selects markets. `shared/registry.json` publishes mappings and statuses. |
 | DRY_RUN | Defaults to false. Set true to log decisions without signing or sending. |
 

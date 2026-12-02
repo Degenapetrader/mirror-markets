@@ -29,7 +29,7 @@ test("a legacy standalone create is seeded when a live midpoint returns to boots
   let end=Math.floor(Date.now()/1000)+3600;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"condition",closed:false,
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
-  pm.price=async()=>({time:Date.now(),bid:.49,ask:.51,mid:.5});
+  pm.price=async()=>({time:Date.now(),observedAt:Date.now(),bid:.49,ask:.51,mid:.5});
   let deposited=0, seeds=0;
   await writeFile(c.registry,JSON.stringify([legacyOpening(ch,"condition",end,.5)])); await r.load();
   ch.market=async()=>({endTs:{toNumber:()=>end},group:PublicKey.default,initialPriceBps:5000,
@@ -43,10 +43,10 @@ test("a legacy standalone create is seeded when a live midpoint returns to boots
     assert.fail("unexpected action");
   };
   await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[]}));
-  pm.price=async()=>({time:Date.now(),bid:.519,ask:.521,mid:.52});
+  pm.price=async()=>({time:Date.now(),observedAt:Date.now(),bid:.519,ask:.521,mid:.52});
   await r.load(); await refreshMirrors(ch,pm,r);
   assert.equal(deposited,0); assert.equal(r.entries[0].status,"opening");
-  pm.price=async()=>({time:Date.now(),bid:.508,ask:.510,mid:.509});
+  pm.price=async()=>({time:Date.now(),observedAt:Date.now(),bid:.508,ask:.510,mid:.509});
   await refreshMirrors(ch,pm,r); assert.equal(deposited,c.seed);
   pm.price=async()=>assert.fail("already funded pool needs no book");
   await r.load(); assert.equal(r.entries[0].status,"opening");
@@ -78,7 +78,7 @@ test("legacy first seed and preflight retry check the projected empty or already
   let publicSeed=false, keeperSeed=false, mid=.75, tries=0, hash=0;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"a",closed:false,
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
-  pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now()});
+  pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now(),observedAt:Date.now()});
   const z=inversePhi(.85), depth=60, fixed=(n:number)=>bn(BigInt(Math.round(n*2**48)));
   ch.market=async()=>({endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
     group:PublicKey.default,lZero:fixed(publicSeed?1:0),reserveNo:fixed(depth*(z*.85+phi(z))),
@@ -113,7 +113,7 @@ test("atomic standalone opens and seeds at fresh odds and reconciles its single 
   pm.market=async()=>parseMarket({slug,question:label,conditionId:cond,clobTokenIds:[token,"8"],outcomes:["Up","Down"],
     closed:false,endDate:new Date(end*1000).toISOString()});
   let reads=0, sends=0, hash=0, validated=false;
-  pm.price=async()=>{const mid=++reads<=2?.6234:.6578;return {mid,bid:mid-.001,ask:mid+.001,time:Date.now()};};
+  pm.price=async()=>{const mid=++reads<=2?.6234:.6578;return {mid,bid:mid-.001,ask:mid+.001,time:Date.now(),observedAt:Date.now()};};
   ch.market=async()=>null; ch.lp=async()=>null;
   ch.rpc.getBalance=async()=>1e9;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
@@ -149,7 +149,7 @@ async function discovery(t:import("node:test").TestContext) {
   const sources=(slug:string,cond=slug)=>parseMarket({slug,question:"X",conditionId:cond,clobTokenIds:["1".repeat(77),"2"],
     outcomes:["Yes","No"],endDate:new Date(end*1000).toISOString(),negRisk:true,closed:false});
   pm.market=async slug=>sources(slug);
-  pm.price=async()=>({mid:.5,bid:.499,ask:.501,time:Date.now()});
+  pm.price=async()=>({mid:.5,bid:.499,ask:.501,time:Date.now(),observedAt:Date.now()});
   ch.market=async()=>null;ch.lp=async()=>null;ch.rpc.getBalance=async()=>1e9;
   let hash=0;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
@@ -169,7 +169,7 @@ test("actual memo fits at the packet limit; one extra slug byte selects separate
     await writeFile(c.mirrors,JSON.stringify({binary:[{slug}],daily:[],group:[]}));
     pm.market=async()=>sources(slug,cond);
     let mid=.5, created=false;
-    pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now()});
+    pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now(),observedAt:Date.now()});
     ch.market=async()=>created ? {name:[88],group:PublicKey.default,endTs:{toNumber:()=>end},initialPriceBps:5000,
       lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount:null;
     const sent:Transaction[]=[];

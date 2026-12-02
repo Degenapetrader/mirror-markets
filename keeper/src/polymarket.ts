@@ -75,7 +75,7 @@ function bookTime(ts: unknown) {
 function top(bid: number, ask: number, ts: unknown) {
   const time = bookTime(ts);
   if (bid <= 0 || ask >= 1 || bid > ask) throw new Error("Invalid CLOB book");
-  return { bid, ask, mid: (bid+ask)/2, time };
+  return { bid, ask, mid: (bid+ask)/2, time, observedAt: Date.now() };
 }
 export function parseBook(raw: unknown) {
   const b = object(raw);
@@ -87,12 +87,14 @@ export function parseBook(raw: unknown) {
   return top(Math.max(...bids), Math.min(...asks), b.timestamp);
 }
 export type Price = ReturnType<typeof parseBook>;
+const clockSkewMs = 5000;
 export function quality(p: Price, c: Pick<Config,"staleSecs"|"maxSpread">, now = Date.now()) {
-  if (now < p.time || now - p.time > c.staleSecs*1000) return "stale or future price";
+  if (p.time > now+clockSkewMs || now < p.observedAt || now-p.observedAt > c.staleSecs*1000) return "stale or future price";
   if (p.ask - p.bid > c.maxSpread + Number.EPSILON) return "spread too wide";
   return null;
 }
-type Book = Price | { time: number };
+// PONG advances observedAt, but cannot postpone the independent REST check.
+type Book = (Price | { time: number }) & { checkedAt?: number };
 export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: Set<string>) {
   for (const event of Array.isArray(raw) ? raw : [raw]) {
     const e = object(event);
@@ -100,8 +102,13 @@ export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: 
       const token = str(id);
       if (subscribed && !subscribed.has(token)) return;
       const time = bookTime(e.timestamp);
-      if ((cache.get(token)?.time ?? 0) > time) return;
-      try { cache.set(token, parse()); } catch { cache.set(token,{time}); }
+      const previous = cache.get(token);
+      if (time > Date.now()+clockSkewMs || (previous?.time ?? 0) > time) return;
+      try {
+        const p=parse();
+        const unchanged=previous && "mid" in previous && previous.time===time && previous.bid===p.bid && previous.ask===p.ask;
+        cache.set(token,{...p,checkedAt:unchanged ? previous.checkedAt : p.observedAt});
+      } catch { cache.set(token,previous && !("mid" in previous) ? {...previous,time} : {time}); }
     }
     if (e.event_type === "book") update(e.asset_id, () => parseBook(e));
     if (e.event_type === "price_change") {
@@ -156,7 +163,11 @@ export class Polymarket {
       this.ping = heartbeat(ws);
     });
     ws.on("message", data => {
-      if (data.toString() === "PONG") return;
+      if (data.toString() === "PONG") {
+        const observedAt=Date.now();
+        for (const [token,b] of this.cache) if ("mid" in b) this.cache.set(token,{...b,observedAt});
+        return;
+      }
       try { updateBooks(this.cache, JSON.parse(data.toString()),this.tokens); this.backoff = 1000; }
       catch { /* Malformed frames cannot supersede timestamped books. */ }
     });
@@ -183,18 +194,30 @@ export class Polymarket {
   }
   async price(token: string) {
     const live = this.cache.get(token);
-    if (live && "mid" in live && live.time <= Date.now() && Date.now() - live.time <= this.c.staleSecs*1000) return live;
+    const now=Date.now();
+    if (live?.checkedAt!==undefined) {
+      if (now-live.checkedAt < this.c.staleSecs*500) {
+        if ("mid" in live) return live;
+        throw new Error("Waiting for next REST book check");
+      }
+      // Make a quiet book unavailable until REST validates it, including on fetch failure.
+      this.cache.set(token,{time:live.time,checkedAt:now});
+    }
     const q = "?token_id=" + encodeURIComponent(token);
     const book = await this.get("https://clob.polymarket.com/book"+q);
     if (object(book).asset_id !== token) throw new Error("CLOB asset mismatch");
     const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
+    if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
     if (latest && latest.time > time) {
       if ("mid" in latest) return latest;
       throw new Error("REST book predates invalidation");
     }
-    // Remember the REST watermark, but read REST again until a live book arrives.
-    if (this.tokens.has(token)) this.cache.set(token,{time});
-    return parseBook(book);
+    const subscribed=this.tokens.has(token);
+    const checkedAt=latest?.checkedAt;
+    if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
+    const p=parseBook(book);
+    if (subscribed && checkedAt!==undefined) this.cache.set(token,{...p,checkedAt:p.observedAt});
+    return p;
   }
   async usable(token: string) {
     const p = await this.price(token);

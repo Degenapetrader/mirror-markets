@@ -69,6 +69,44 @@ test("swap signing and its persisted reservation use the final prepared amount a
     return {memo:final,ixs:[swap],cost:73,align:0,validUntil:Date.now()+1000};
   }}),/ambiguous send/);
 });
+test("follow-up deposit simulates the signed packet, persists compute failure once, and retries on band re-entry",async t=>{
+  const {ch,m,file,key,c}=await setup(t), market=m.toBase58();
+  const ix=await ch.client.ix.depositLiquidity({market:m,signer:ch.signer,amount:1000});
+  const memo=action("deposit",market,"top up liquidity",.105,.105,.105);
+  let price=.105, simulations=0, submissions=0, simulated:Uint8Array|undefined;
+  const opts={cost:1000,followupPrice:()=>price,expectedDeposit:2000};
+  const rows:string[]=[];t.mock.method(console,"log",(line:string)=>rows.push(JSON.parse(line).event));
+  ch.rpc.simulateTransaction=async(tx,config)=>{
+    simulations++;assert.ok("signatures" in tx);simulated=tx.serialize();
+    assert.ok(config && "sigVerify" in config && config.sigVerify);
+    const packet=Transaction.from(simulated);
+    assert.ok(packet.verifySignatures());assert.equal(packet.instructions[0].data.readUInt32LE(1),1_400_000);
+    assert.deepEqual(packet.instructions[1].data,ix.data);
+    return {context:{slot:4},value:{err:{InstructionError:[1,"ProgramFailedToComplete"]},logs:null,accounts:null,unitsConsumed:1400000}};
+  };
+  ch.rpc.sendRawTransaction=async()=>{submissions++;return "sig";};
+  await ch.send(memo,[ix],opts);await ch.send(memo,[ix],opts);
+  assert.equal(simulations,1);assert.equal(submissions,0);assert.equal(ch.account(market).exposure,0);
+  assert.equal(ch.account(market).pending,undefined);assert.deepEqual(ch.account(market).deposit_infeasible,{price:.105,outside:true});
+  const resumed=new Chain(c,key,file);await resumed.load();
+  assert.equal(await resumed.depositBlocked(market,.1),true);
+  price=.15;ch.rpc.simulateTransaction=async()=>{
+    simulations++;return {context:{slot:5},value:{err:{InstructionError:[1,"Other"]},logs:["Program failed: exceeded CUs meter"]}};
+  };
+  await ch.send(memo,[ix],opts);await ch.send(memo,[ix],opts);
+  assert.equal(simulations,2);assert.deepEqual(ch.account(market).deposit_infeasible,{price:.15,outside:false});
+  assert.equal(rows.filter(e=>e==="deposit_infeasible").length,1);
+  assert.equal(await ch.depositBlocked(market,.86),true);
+  price=.85;
+  ch.rpc.simulateTransaction=async tx=>{simulations++;simulated=tx.serialize();return {context:{slot:6},value:{err:null,logs:[]}};};
+  ch.rpc.sendRawTransaction=async bytes=>{submissions++;assert.deepEqual(Buffer.from(bytes),Buffer.from(simulated!));return "sig";};
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:7},value:[{slot:7,err:null,confirmationStatus:"confirmed",confirmations:1}]});
+  await ch.send(memo,[ix],opts);assert.equal(submissions,1);assert.equal(simulations,3);
+  assert.equal(ch.account(market).exposure,1000);assert.equal(ch.account(market).deposit_infeasible,undefined);
+  ch.rpc.simulateTransaction=async()=>({context:{slot:8},value:{err:{InstructionError:[1,{Custom:6001}]},logs:[]}});
+  await assert.rejects(ch.send(memo,[ix],opts),/simulation failed/);
+  assert.equal(submissions,1);assert.equal(ch.account(market).deposit_infeasible,undefined);assert.equal(ch.account(market).pending,undefined);
+});
 test("a definite simulation failure gets at most one newly signed retry",async t=>{
   const {ch,m,buy,ixs} = await setup(t);
   const hashes: (string|undefined)[] = [];

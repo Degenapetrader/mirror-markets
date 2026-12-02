@@ -62,11 +62,14 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
   const actions:string[]=[];
   ch.freeCash=async()=>cash; ch.ready=async()=>{};
   const index=(m:string)=>keys.findIndex(k=>k.toBase58()===m);
-  ch.account=m=>({exposure:exposure[index(m)],alignedSpend:0});
+  let blockedLeg=-1, extremeLeg=-1;
+  ch.account=m=>({exposure:exposure[index(m)],alignedSpend:0,deposit_infeasible:index(m)===blockedLeg?{price:.5,outside:false}:undefined});
   ch.lp=async k=>({collateralDeposited:{toNumber:()=>totals[index(k.toBase58())]}} as LpPositionAccount);
-  ch.fundingSnapshot=async(markets,dest)=>({markets:markets.map(k=>({group:index(k.toBase58())<2?group:PublicKey.default,
-    endTs:{toNumber:()=>end},lastAccrualTs:{toNumber:()=>end-86400},lZero:1n<<48n,reserveYes:0n,reserveNo:0n,
-    resolved:false,winningSide:0} as unknown as MarketAccount)),lp:await ch.lp(dest)});
+  const pool=(k:PublicKey)=>({group:index(k.toBase58())<2?group:PublicKey.default,
+    endTs:{toNumber:()=>end},lastAccrualTs:{toNumber:()=>end-86400},lZero:1n<<48n,reserveYes:index(k.toBase58())===extremeLeg ? 1000n<<48n : 0n,reserveNo:0n,
+    resolved:false,winningSide:0} as unknown as MarketAccount);
+  ch.market=async k=>pool(k);
+  ch.fundingSnapshot=async(markets,dest)=>({markets:markets.map(pool),lp:await ch.lp(dest)});
   pm.market=async slug=>parseMarket({slug,question:slug,conditionId:slug,clobTokenIds:[slug,"other"],outcomes:["Yes","No"],
     closed:false,endDate:new Date(end*1000).toISOString()});
   pm.price=async token=>{
@@ -88,4 +91,9 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
   assert.deepEqual(actions,[daily,"binary","leg-a","leg-b"]);assert.deepEqual(totals.slice(0,2),[210e6,210e6]);assert.equal(cash,c.reserve);
   await topUp(ch,pm,registry);assert.equal(actions.length,4);
   cash=2000e6;await topUp(ch,pm,registry);assert.equal(totals[0],410e6);
+  blockedLeg=1;await topUp(ch,pm,registry);assert.equal(actions.at(-1),"leg-a");assert.equal(totals[0],600e6);
+  blockedLeg=-1;extremeLeg=1;const afterEligible=actions.length, source=pm.market;
+  let sourceReads=0;pm.market=async slug=>{sourceReads++;return source(slug);};
+  await topUp(ch,pm,registry);assert.equal(actions.length,afterEligible);assert.equal(sourceReads,0);
+  extremeLeg=-1;await topUp(ch,pm,registry);assert.equal(actions.length,afterEligible+1);assert.equal(actions.at(-1),"leg-b");
 });

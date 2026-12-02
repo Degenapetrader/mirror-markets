@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { LAMPORTS_PER_SOL, Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, type AccountInfo, type TransactionInstruction } from "@solana/web3.js";
+import { LAMPORTS_PER_SOL, Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, VersionedTransaction, type AccountInfo, type TransactionInstruction } from "@solana/web3.js";
 import type { MarketAccount, GroupMarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, unpackAccount } from "@solana/spl-token";
 import { createMemoInstruction } from "@solana/spl-memo";
@@ -33,8 +33,10 @@ async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
 }
 type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number;
   expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
-interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status }
+interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status;
+  deposit_infeasible?:{price:number;outside:boolean} }
 type Journal = { wallet: string; program: string; accounts: Record<string,Account>; faucet?:{lastClaim:number;nextClaim:number} };
+export const depositPriceInBand=(price:number)=>price>=0.15 && price<=0.85;
 export function requestFaucet(wallet:string) {
   return fetch("https://pm-amm-devnet.vercel.app/api/faucet",{method:"POST",redirect:"error",
     headers:{"content-type":"application/json"},body:JSON.stringify({wallet}),signal:AbortSignal.timeout(20_000)});
@@ -105,6 +107,13 @@ export class Chain {
       throw new Error("Missing or invalid keeper accounting for " + m);
     return a;
   }
+  async depositBlocked(m:string,price:number) {
+    const flag=this.account(m).deposit_infeasible;
+    if (!flag) return false;
+    if (depositPriceInBand(price)) return !flag.outside;
+    if (!flag.outside) await this.save(m,a=>({...a!,deposit_infeasible:{...flag,outside:true}}));
+    return true;
+  }
   private finish(m: string, p: Pending, success: boolean, slot?: number) {
     return this.save(m,a=>{
       if (!a) throw new Error("Missing pending account");
@@ -154,6 +163,7 @@ export class Chain {
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options: {
     createsMarket?:boolean; mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number;
+    followupPrice?:()=>number|undefined;
     prepareDepositMemo?:()=>Promise<Action>;
     prepareSwap?:()=>Promise<{memo:Action;ixs:TransactionInstruction[];cost:number;align:number;validUntil:number}>
   } = {}) {
@@ -194,14 +204,35 @@ export class Chain {
       tx.sign(this.key);
       const bytes = tx.serialize();
       const signature = anchor.utils.bytes.bs58.encode(tx.signature!);
+      const depositPrice=options.followupPrice?.();
+      if (depositPrice!==undefined) {
+        if (await this.depositBlocked(m,depositPrice)) return;
+        const {value}=await this.rpc.simulateTransaction(VersionedTransaction.deserialize(bytes),{
+          commitment:"confirmed",sigVerify:true,minContextSlot:Math.max(latest.context.slot,a.confirmedSlot ?? 0)});
+        if (value.err) {
+          const details=JSON.stringify(value.err);
+          const computeFailure=/ProgramFailedToComplete|ComputationalBudgetExceeded|exceeded (?:CUs? meter|compute units?|computational budget)/i;
+          if (!computeFailure.test(details) && !value.logs?.some(line=>computeFailure.test(line)))
+            throw new Error("Deposit simulation failed "+details);
+          await this.save(m,current=>{
+            if (current!==original) throw new Error("Market journal changed during simulation");
+            return {...a,deposit_infeasible:{price:depositPrice,outside:!depositPriceInBand(depositPrice)}};
+          });
+          if (!a.deposit_infeasible) log("deposit_infeasible",{m,price:depositPrice});
+          return;
+        }
+      }
       const pending = {signature, slot:latest.context.slot, lastValidBlockHeight:b.lastValidBlockHeight, cost, align,
         expectedDeposit:options.expectedDeposit,kind:memo.k,status:memo.k==="status"?memo.status:undefined};
       await this.save(m,current=>{
         if (current !== original) throw new Error("Market journal changed during decision");
-        return {...a,pending};
+        const reserved={...a,pending};
+        if (depositPrice!==undefined) delete reserved.deposit_infeasible;
+        return reserved;
       });
       try {
         await options.beforeSubmit?.();
+        if (depositPrice===undefined && options.followupPrice?.()!==undefined) throw new Error("Pool bootstrapped before deposit submission");
         if (validUntil !== undefined && Date.now() >= validUntil)
           throw new Error("Trade decision expired before submission");
       } catch (e) {

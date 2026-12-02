@@ -1,6 +1,6 @@
 import { PublicKey } from "@solana/web3.js";
 import { marketState } from "../../shared/quote.ts";
-import { Chain, log, message } from "./chain.ts";
+import { Chain, depositPriceInBand, log, message } from "./chain.ts";
 import { action, type Entry } from "./memo.ts";
 import { dailySlugs, Polymarket, quality } from "./polymarket.ts";
 import type { Registry } from "./registry.ts";
@@ -27,20 +27,28 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
       const totals:number[]=[];
       for (const [i,e] of legs.entries()) {
         await ch.ready(e.m,true);
+        const pool=await ch.market(keys[i]);
+        if (!pool) throw new Error("Missing top-up pool");
+        const price=marketState(pool).price;
+        if (await ch.depositBlocked(e.m,price) || !depositPriceInBand(price)) {totals.push(Infinity);continue;}
         totals.push((await ch.lp(keys[i]))?.collateralDeposited.toNumber() ?? 0);
       }
-      const least=Math.min(...totals), i=totals.indexOf(least), e=legs[i], market=keys[i];
+      const least=Math.min(...totals);
+      if (!Number.isFinite(least)) continue;
+      const i=totals.indexOf(least), e=legs[i], market=keys[i];
       const tied=legs.filter((_,j)=>totals[j]===least);
       const room=Math.min(...tied.map(leg=>c.maxExposure-ch.account(leg.m).exposure));
       const next=Math.min(c.targetLiquidity,...totals.filter(n=>n>least));
       const amount=Math.min(next-least,c.topupChunk,room,Math.floor((cash-c.reserve)/tied.length));
       if (amount<1000) continue;
-      let validUntil:number|undefined;
+      let validUntil:number|undefined, price:number;
       async function check() {
         const snapshot=await ch.fundingSnapshot(keys,market);
         if ((snapshot.lp?.collateralDeposited.toNumber() ?? 0)!==least) throw new Error("Keeper LP deposit changed");
         validUntil=Math.min(...snapshot.markets.map(m=>(m.endTs.toNumber()-6*3600)*1000));
         const states=snapshot.markets.map(m=>marketState(m));
+        price=states[i].price;
+        if (!depositPriceInBand(price)) throw new Error("Top-up price outside 15%..85%");
         if (states.some((s,j)=>s.resolved || s.secondsLeft<=6*3600 || s.lEff<=0 ||
           !snapshot.markets[j].group.equals(e.g ? new PublicKey(e.g) : PublicKey.default))) throw new Error("Top-up pool ineligible");
         const books=await Promise.all(legs.map(async leg=>{
@@ -57,7 +65,7 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
       const memo=await check();
       const ix=await ch.client.ix.depositLiquidity({signer:ch.signer,market,amount});
       submitting=true;
-      await ch.send(memo,[ix],{cost:amount,expectedDeposit:least+amount,validUntil,prepareDepositMemo:async()=>{
+      await ch.send(memo,[ix],{cost:amount,expectedDeposit:least+amount,followupPrice:()=>price,validUntil,prepareDepositMemo:async()=>{
         if (await ch.freeCash()-c.reserve<amount*tied.length) throw new Error("Top-up reserve unavailable");
         return check();
       }});

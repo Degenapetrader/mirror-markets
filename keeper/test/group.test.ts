@@ -24,7 +24,8 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[{eventSlug:"fixture",maxLegs:2}]}));
   const authority = Keypair.generate(), ch = new Chain(c,authority,join(dir,"state.json")), client = ch.client, pm = new Polymarket(c);
   ch.rpc.getBalance=async()=>1e9;
-  const r = new Registry(c.registry,false); await r.load();
+  const transitions:{m:string;status:string}[]=[];
+  const r = new Registry(c.registry,false,async memo=>{transitions.push(memo);}); await r.load();
   const end = Math.floor(Date.now()/1000)+86400;
   const gamma = ["a","b"].map((a,i)=>parseMarket({slug:a.repeat(85),question:"Who wins?",groupItemTitle:a.repeat(64),
     outcomes:["Yes","No"],clobTokenIds:[String(i+1).repeat(78),"9"],conditionId:"0x"+a.repeat(64),
@@ -39,7 +40,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   };
   let group: GroupMarketAccount | null = null;
   const markets = new Map<string,MarketAccount>(), deposits = new Map<string,number>();
-  const accounts = new Map<string,{exposure:number;alignedSpend:number}>();
+  const accounts = new Map<string,{exposure:number;alignedSpend:number;deposit_infeasible?:{price:number;outside:boolean}}>();
   const calls: Action[] = [];
   client.fetchMarket = async k=>markets.get(k.toBase58()) ?? null;
   client.fetchGroup = async()=>group;
@@ -170,6 +171,20 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]);
   assert.deepEqual([...deposits.values()],[c.seed+c.openSeed,c.seed+c.openSeed]);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend<=c.alignMax && ch.account(e.m).exposure<=c.maxExposure));
+  // A compute-blocked leg retains its opening seed while its sibling passes the full funding gate.
+  const blocked=r.entries[0].m, sibling=r.entries[1].m;
+  accounts.get(blocked)!.deposit_infeasible={price:.7,outside:false};
+  deposits.set(blocked,c.openSeed);deposits.set(sibling,c.openSeed);
+  await r.status([blocked,sibling],"aligning","test funding recovery");
+  const beforeWaiver=calls.length;
+  await track(ch,pm,r);
+  assert.deepEqual(calls.slice(beforeWaiver).map(a=>[a.k,a.m]),[["deposit",sibling]]);
+  assert.equal(deposits.get(blocked),c.openSeed);assert.equal(deposits.get(sibling),c.openSeed+c.seed);
+  assert.deepEqual(transitions.slice(-2).map(t=>[t.m,t.status]),[[blocked,"tracking"],[sibling,"tracking"]]);
+  await r.status([blocked,sibling],"aligning","test restart");
+  const beforeRestart=calls.length;await track(ch,pm,r);
+  assert.equal(calls.length,beforeRestart);assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]);
+  delete accounts.get(blocked)!.deposit_infeasible;deposits.set(blocked,c.openSeed+c.seed);
   rawScale=1.15;
   const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);

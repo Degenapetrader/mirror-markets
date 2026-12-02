@@ -83,6 +83,8 @@ test("legacy first seed and preflight retry check the projected empty or already
   ch.market=async()=>({endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
     group:PublicKey.default,lZero:fixed(publicSeed?1:0),reserveNo:fixed(depth*(z*.85+phi(z))),
     reserveYes:fixed(depth*(z*.85+phi(z)-z)),winningSide:0,resolved:false} as MarketAccount);
+  let simulations=0;
+  ch.rpc.simulateTransaction=async()=>{assert.ok(publicSeed);simulations++;return {context:{slot:4},value:{err:null,logs:[]}};};
   ch.lp=async()=>keeperSeed ? {collateralDeposited:bn(c.seed)} as LpPositionAccount:null;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:4},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
@@ -99,7 +101,7 @@ test("legacy first seed and preflight retry check the projected empty or already
   await refreshMirrors(ch,pm,r); assert.equal(tries,0);assert.equal(r.entries[0].status,"opening");
   mid=capitalPhi(inversePhi(.75)*Math.sqrt(3600/14400));
   await refreshMirrors(ch,pm,r);assert.equal(tries,1);assert.equal(keeperSeed,false);
-  mid=.85;await refreshMirrors(ch,pm,r);assert.equal(tries,2);assert.equal(r.entries[0].status,"tracking");
+  mid=.85;await refreshMirrors(ch,pm,r);assert.equal(tries,2);assert.equal(simulations,1);assert.equal(r.entries[0].status,"tracking");
 });
 test("atomic standalone opens and seeds at fresh odds and reconciles its single reserved signature",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-atomic-"));t.after(()=>rm(dir,{recursive:true,force:true}));

@@ -214,10 +214,13 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
       for (const e of legs) await guard(e.m,async()=>{
         await ch.ready(e.m,true);
         const deposited=(await ch.lp(new PublicKey(e.m)))?.collateralDeposited.toNumber();
-        if (deposited===c.seed+c.openSeed) funded++; else needsFunding=true;
+        if (deposited===c.seed+c.openSeed) funded++;
+        else if (deposited===c.openSeed && ch.account(e.m).deposit_infeasible &&
+          await ch.depositBlocked(e.m,marketState(await pool(new PublicKey(e.m))).price)) funded++;
+        else needsFunding=true;
       });
       if (funded===legs.length && !c.dry)
-        await registry.status(legs.map(e=>e.m),"tracking","aligned group liquidity confirmed");
+        await registry.status(legs.map(e=>e.m),"tracking","group funding complete");
       if (!needsFunding) return;
     }
     const markets: (MarketAccount | undefined)[] = Array(legs.length).fill(undefined);
@@ -303,22 +306,23 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
       const deposited = lp.collateralDeposited.toNumber();
       if (deposited !== c.openSeed+c.seed) {
         if (deposited !== c.openSeed) throw new Error("Unexpected group LP deposit total");
-        const p = marketState(markets[i]!).price;
+        let p = marketState(markets[i]!).price;
+        if (await ch.depositBlocked(e.m,p)) {funded++;return;}
         await ch.send(action("deposit",e.m,"fund aligned group leg",refs.raw[i].mid,p,p),
-          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,expectedDeposit:deposited+c.seed,prepareDepositMemo:async()=>{
+          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,expectedDeposit:deposited+c.seed,followupPrice:()=>p,prepareDepositMemo:async()=>{
             const snapshot=await ch.fundingSnapshot(legs.map(e=>new PublicKey(e.m)),market);
             markets.splice(0,markets.length,...snapshot.markets);
             const latest=await references(refs.raw);
             if (!fundingGate(latest.targets) || snapshot.lp?.collateralDeposited.toNumber()!==deposited)
               throw new Error("Group moved outside funding gate");
-            const price=marketState(snapshot.markets[i]).price;
+            p=marketState(snapshot.markets[i]).price;
             const why="fund aligned group leg, raw ref sum "+latest.rawSum.toFixed(4)+", normalized sum 1.0000, normalized target "+latest.targets[i].mid.toFixed(4);
-            return action("deposit",e.m,why,latest.raw[i].mid,price,price);
+            return action("deposit",e.m,why,latest.raw[i].mid,p,p);
           }});
       }
       funded++;
     });
-    if (!c.dry && funded===legs.length) await registry.status(legs.map(e=>e.m),"tracking","aligned group liquidity confirmed");
+    if (!c.dry && funded===legs.length) await registry.status(legs.map(e=>e.m),"tracking","group funding complete");
   }
   const live = registry.entries.filter(e=>e.status==="tracking" || e.status==="aligning");
   for (const e of live.filter(e=>!e.g)) await guard(e.m,()=>binary(e));

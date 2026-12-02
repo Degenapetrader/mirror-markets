@@ -124,6 +124,8 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     if (group && !slot?.equals(key)) ixs.push(await client.ix.attachLegToGroup({authority,market:key,
       group:new PublicKey(e.g!),legIndex:group.index}));
     const cost=deposited || settlement ? 0 : amount;
+    let followupPrice:number|undefined;
+    if (cost && existing && !existing.lZero.isZero() && await ch.depositBlocked(e.m,marketState(existing).price)) return;
     async function seedMemo() {
       const m=await ch.market(key), observed=(await pm.usable(e.pm.token)).mid;
       const at=Math.floor(Date.now()/1000);
@@ -132,14 +134,24 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       // Bootstrap sets reserves using today's depth but leaves lastAccrualTs at its stored value.
       const projected=m && !m.lZero.isZero() ? marketState(m,at).price : m
         ? capitalPhi(inversePhi(boot)*Math.sqrt((end-at)/(end-m.lastAccrualTs.toNumber()))) : boot;
+      followupPrice=m && !m.lZero.isZero() ? projected : undefined;
       if (!Number.isFinite(projected) || Math.abs(observed-projected)*100>ch.c.band+0.5+1e-12)
         throw new Error("Standalone seed deferred: reference outside projected pool band");
       return action("deposit",e.m,"seed mirror",observed,projected,projected);
     }
-    const standalone=cost && !group ? {prepareDepositMemo:seedMemo,beforeSubmit:async()=>{await seedMemo();}} : {};
-    if (ixs.length) await ch.send(action(settlement?"create":"deposit",e.m,settlement ? "attach expired leg (no deposit)" :
-      group ? "seed and attach group leg" : "seed mirror",settlement?opening.ref:ref,price,price),ixs,
-      {...standalone,cost,expectedDeposit:cost ? deposited+cost : undefined,validUntil:cost ? end*1000 : undefined});
+    if (ixs.length) {
+      const memo=action(settlement?"create":"deposit",e.m,settlement ? "attach expired leg (no deposit)" :
+        group ? "seed and attach group leg" : "seed mirror",settlement?opening.ref:ref,price,price);
+      const prepareDepositMemo=group ? async()=>{
+        const m=await ch.market(key);
+        followupPrice=m && !m.lZero.isZero() ? marketState(m).price : undefined;
+        return memo;
+      } : seedMemo;
+      const confirmed=await ch.send(memo,ixs,{cost,expectedDeposit:cost ? deposited+cost : undefined,
+        validUntil:cost ? end*1000 : undefined,prepareDepositMemo:cost ? prepareDepositMemo : undefined,
+        beforeSubmit:cost && !group ? async()=>{await seedMemo();} : undefined,followupPrice:()=>followupPrice});
+      if (cost && !ch.c.dry && confirmed===undefined) return;
+    }
     if (!ch.c.dry) await registry.status([e.m],settlement || !group ? "tracking" : "aligning",
       settlement ? "opening ended; awaiting settlement" : "opening seed confirmed");
   }

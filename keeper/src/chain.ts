@@ -56,7 +56,8 @@ type Blockhash = Awaited<ReturnType<Connection["getLatestBlockhashAndContext"]>>
 type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number; fast?:FastTiming;
   expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
 interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status;
-  landedSignature?:string;
+  landedSignature?:string; // Older journals have no expiry for this signature.
+  landedSignatures?:Record<string,number>;
   deposit_infeasible?:{price:number;outside:boolean} }
 type Journal = { wallet: string; program: string; accounts: Record<string,Account>; faucet?:{lastClaim:number;nextClaim:number} };
 interface SendOptions {
@@ -182,16 +183,20 @@ export class Chain {
     if (!flag.outside) await this.save(m,a=>({...a!,deposit_infeasible:{...flag,outside:true}}));
     return true;
   }
-  private async finish(m: string, p: Pending, success: boolean, slot?: number,expired=false) {
+  private async finish(m: string, p: Pending, success: boolean, slot?: number,expired=false,height?:number) {
     let settled:Pending|undefined;
+    const landed=!expired && slot!==undefined;
+    if (landed && this.state.accounts[m]?.landedSignatures) height=await this.rpc.getBlockHeight("finalized");
     await this.save(m,a=>{
       if (!a) throw new Error("Missing pending account");
       if (a.pending?.signature !== p.signature) return a;
       const {pending,...rest} = a;
       settled=pending;
+      const signatures=Object.fromEntries(Object.entries(a.landedSignatures ?? {}).filter(([,end])=>height===undefined || end>=height));
+      if (landed && (height===undefined || p.lastValidBlockHeight>=height)) signatures[p.signature]=p.lastValidBlockHeight;
       return {...rest,exposure: Math.max(0,a.exposure + (success ? p.cost : 0)),
         alignedSpend:a.alignedSpend + (success ? p.align : 0),
-        ...(!expired && slot!==undefined ? {landedSignature:p.signature} : {}),
+        ...(landed || a.landedSignatures ? {landedSignatures:signatures} : {}),
         ...(success && p.status ? {status:p.status} : {}),
         ...(slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
     });
@@ -235,7 +240,7 @@ export class Chain {
           const lp=await this.lp(new PublicKey(m),root.absoluteSlot);
           debit=(lp?.collateralDeposited.toNumber() ?? 0)>=expected;
         }
-        await this.finish(m,p,debit,root.absoluteSlot,true);
+        await this.finish(m,p,debit,root.absoluteSlot,true,root.blockHeight);
         if (pruned) log("pruned_confirmation",{m,signature:p.signature,reserved:debit?p.cost:0});
         return;
       }
@@ -289,7 +294,8 @@ export class Chain {
       tx.sign(this.key);
       const bytes = tx.serialize();
       const signature = anchor.utils.bytes.bs58.encode(tx.signature!);
-      if (signature===original?.landedSignature) throw new Error("Waiting for fresh signing blockhash");
+      if (signature===original?.landedSignature || original?.landedSignatures?.[signature]!==undefined)
+        throw new Error("Waiting for fresh signing blockhash");
       const depositPrice=options.followupPrice?.();
       if (depositPrice!==undefined) {
         if (await this.depositBlocked(m,depositPrice)) return;

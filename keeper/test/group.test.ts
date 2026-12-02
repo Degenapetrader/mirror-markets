@@ -152,6 +152,9 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   changedPool=true; await track(ch,pm,r);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100)); changedPool=false;
   const fetchMarket=client.fetchMarket; let failFirst=true;
+  client.fetchMarket=async k=>k.toBase58()===r.entries[0].m ? null : fetchMarket(k);
+  const beforeMissing=calls.filter(c=>c.k==="trade").length;
+  await track(ch,pm,r);assert.equal(calls.filter(c=>c.k==="trade").length,beforeMissing);
   client.fetchMarket=async k=>{
     if (k.toBase58()===r.entries[0].m && failFirst) {failFirst=false; throw new Error("429 first leg");}
     return fetchMarket(k);

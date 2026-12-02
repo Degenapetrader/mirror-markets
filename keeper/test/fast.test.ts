@@ -64,6 +64,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   let blockhash=Keypair.generate().publicKey.toBase58(), finished=false, balanceReads=0;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:90},value:{blockhash,lastValidBlockHeight:200}});
   ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
+  ch.rpc.getBlockHeight=async()=>100;
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:200},value:[finished && outcome==="confirmed" ?
     {confirmationStatus:"confirmed",slot:(ch.account(m).pending?.fast?.triggerSlot ?? 100)+1,confirmations:1,err:null} : null]});
   ch.rpc.getEpochInfo=async()=>({absoluteSlot:190,blockHeight:finished ? 201 : 100,epoch:0,slotIndex:0,slotsInEpoch:300});
@@ -121,6 +122,12 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   };
   notice(98);notice(98,otherData);notice(98);
   await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
+  if (g) {
+    const confirmation=ch.confirmationSlot.bind(ch);
+    ch.confirmationSlot=(...markets)=>markets.includes(sibling)?100:confirmation(...markets);
+    notice(99);await sleep(5);assert.equal(sends.length,0);
+    ch.onMarket!(sibling,pool,100);
+  }
   notice(100);notice(100);notice(99);
   await until(()=>sends.length===1);
   await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/in flight/);
@@ -139,12 +146,21 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/pending/);
   book(.72);notice(102);notice(102);assert.equal(sends.length,1);
   finished=true;blockhash=Keypair.generate().publicKey.toBase58();
+  let refreshed!:()=>void;
+  if (!g) {
+    const balances=ch.balances, gate=new Promise<void>(resolve=>{refreshed=resolve;});
+    ch.balances=async(k,s)=>{await gate;return balances(k,s);};
+  }
   await ch.ready(m);finished=false;
   if (outcome==="expired") {
     notice(190);notice(102);await sleep(5);assert.equal(sends.length,1);
     notice(191);
+  } else {
+    notice(103);assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,1);
+    refreshed();
   }
   await until(()=>sends.length===2 && !ch.sending.has(m));
+  assert.equal(ch.account(m).pending?.fast?.triggerSlot,g?191:103);
   assert.equal(JSON.parse(sends[1].instructions.at(-1)!.data.toString()).ref,.72);
   const record=rows.find(l=>l.event==="fast_trade")!;
   assert.equal(record.triggerSlot,100);assert.equal(record.landingSlot,outcome==="confirmed"?101:null);
@@ -170,6 +186,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   feed["socket"]!.emit("open");assert.equal(subscriptions.length,2);
 });
 test("invalid tracking entries and individual subscription errors leave healthy subscriptions active",t=>{
+  t.mock.timers.enable({apis:["setTimeout","setInterval"]});
   const c=config({}),ch=new Chain(c,Keypair.generate()),r=new Registry("",true),pm=new Polymarket(c);
   ch.devnetVerified=true;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:1},value:{blockhash:PublicKey.default.toBase58(),lastValidBlockHeight:100}});
@@ -177,20 +194,28 @@ test("invalid tracking entries and individual subscription errors leave healthy 
   const entry=(m:string)=>({v:1,k:"mirror",status:"tracking",g:null,m,label:"test",pm:{slug:"test",cond:"test",token:"1"}} as const);
   r.entries=[entry("bad!"),entry(keys[0]),entry(keys[1])];
   t.mock.method(https,"request",()=>Object.assign(new EventEmitter(),{end(){}}));
-  t.mock.method(WebSocket.prototype,"send",()=>{});
+  const requests:{id:number;params:[string,unknown]}[]=[];
+  t.mock.method(WebSocket.prototype,"send",(data:string)=>{requests.push(JSON.parse(data));});
   t.mock.method(WebSocket.prototype,"terminate",function(this:WebSocket){this.emit("close");});
   const rows:string[]=[];t.mock.method(console,"log",(l:string)=>rows.push(l));
   const feed=new FastPath(ch,pm,r);t.after(()=>{ch.stopping=true;feed.close();});feed.start();
   const socket=feed["socket"]!;socket.emit("open");
   const frame=(v:unknown)=>socket.emit("message",Buffer.from(JSON.stringify(v)),false);
-  frame({id:1,error:{code:-32602,message:"/private?api-key=secret"}});frame({id:2,result:100});
+  frame({id:1,error:{code:-32603,message:"/private?api-key=secret"}});frame({id:2,result:100});
   const events:string[]=[];t.mock.method(feed as any,"notice",(m:string)=>events.push(m));
   frame({method:"accountNotification",params:{subscription:100,result:{}}});
   assert.deepEqual(events,[keys[1]]);
+  t.mock.timers.tick(999);assert.equal(requests.length,2);t.mock.timers.tick(1);
+  assert.equal(requests[2].params[0],keys[0]);frame({id:requests[2].id,error:{code:429}});
+  t.mock.timers.tick(1999);assert.equal(requests.length,3);t.mock.timers.tick(1);
+  assert.equal(requests[3].params[0],keys[0]);frame({id:requests[3].id,result:101});
+  frame({method:"accountNotification",params:{subscription:101,result:{}}});
+  frame({method:"accountNotification",params:{subscription:100,result:{}}});
+  assert.deepEqual(events,[keys[1],keys[0],keys[1]]);
   ch.atas=()=>{throw new Error("unavailable ATA");};r.entries.push(entry(keys[2]));r.onChange!();
   assert.equal(feed["socket"],socket);assert.equal(feed["tracked"].size,2);
   assert.ok(rows.some(l=>l.includes("bad!")));assert.ok(rows.some(l=>l.includes(keys[2])));
-  assert.ok(rows.some(l=>l.includes("RPC -32602")));assert.doesNotMatch(rows.join(""),/private|secret/);
+  assert.ok(rows.some(l=>l.includes("RPC -32603")));assert.doesNotMatch(rows.join(""),/private|secret/);
 });
 for (const ack of [true,false]) test(ack ? "two missed pongs reconnect after an answered ping" : "missing subscription ack terminates at ten seconds",t=>{
   t.mock.timers.enable({apis:["setTimeout","setInterval"]});

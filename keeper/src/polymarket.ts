@@ -206,20 +206,26 @@ export class Polymarket {
       this.cache.set(token,{time:live.time,checkedAt:now});
     }
     const q = "?token_id=" + encodeURIComponent(token);
-    const book = await this.get("https://clob.polymarket.com/book"+q);
-    if (object(book).asset_id !== token) throw new Error("CLOB asset mismatch");
-    const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
-    if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
-    if (latest && latest.time > time) {
-      if ("mid" in latest && latest.checkedAt!==undefined) return latest;
-      throw new Error("REST book predates invalidation");
+    try {
+      const book = await this.get("https://clob.polymarket.com/book"+q);
+      if (object(book).asset_id !== token) throw new Error("CLOB asset mismatch");
+      const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
+      if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
+      if (latest && latest.time > time) {
+        if ("mid" in latest && latest.checkedAt!==undefined) return latest;
+        throw new Error("REST book predates invalidation");
+      }
+      const subscribed=this.tokens.has(token),checkedAt=latest?.checkedAt;
+      if (subscribed && !(latest && "mid" in latest && latest!==live && latest.time===time))
+        this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
+      const p=parseBook(book);
+      if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
+      return p;
+    } catch (error) {
+      if (live && "mid" in live && live.checkedAt===undefined && this.cache.get(token)===live)
+        this.cache.set(token,{time:live.time});
+      throw error;
     }
-    const subscribed=this.tokens.has(token);
-    const checkedAt=latest?.checkedAt;
-    if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
-    const p=parseBook(book);
-    if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
-    return p;
   }
   cached(token:string) {
     const b=this.cache.get(token);

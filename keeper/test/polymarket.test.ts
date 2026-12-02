@@ -133,3 +133,20 @@ test("PONG observes quiet WS books but cannot postpone or repeat the half-window
   await assert.rejects(pm.usable("101"),/next REST book check/); assert.equal(reads,2);
   t.mock.timers.tick(1); fail=false; assert.equal((await pm.usable("101")).mid,.60); assert.equal(reads,3);
 });
+test("failed REST-only revalidation invalidates cached odds and preserves a concurrent WS update",async t=>{
+  const pm=new Polymarket(config({}));pm.close();pm.subscribe(["101"]);
+  const timestamp=Date.now();
+  let response=Response.json({...book,timestamp});
+  t.mock.method(globalThis,"fetch",async()=>response);
+  for (const bad of [new Response(null,{status:404}),Response.json(null)]) {
+    response=Response.json({...book,timestamp});await pm.usable("101");assert.equal(pm.cached("101").mid,.59);
+    response=bad;await assert.rejects(pm.usable("101"));assert.throws(()=>pm.cached("101"),/validation/);
+  }
+  response=Response.json({...book,timestamp});await pm.usable("101");
+  let reply!:(value:Response)=>void;
+  t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{reply=resolve;}));
+  const checking=pm.usable("101");
+  updateBooks(pm["cache"],{...book,timestamp:timestamp+1,asks:[{price:".62",size:"1"}]});
+  reply(new Response(null,{status:503}));await assert.rejects(checking);
+  assert.equal(pm.cached("101").mid,.60);
+});

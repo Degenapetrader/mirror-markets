@@ -155,6 +155,7 @@ async function discovery(t:import("node:test").TestContext) {
   ch.market=async()=>null;ch.lp=async()=>null;ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
   ch.freeCash=async()=>1e9-ch.reservedCash();
   let hash=0;
+  ch.rpc.getBlockHeight=async()=>3;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:4},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
   return {c,ch,pm,end,sources};

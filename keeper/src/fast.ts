@@ -38,6 +38,7 @@ export class FastPath {
       const at=Date.now(), track=this.tracked.get(m);
       if (track && slot>=(track.inventory?.slot ?? 0)) track.inventory={yes:b.yes,no:b.no,at,slot};
       if (slot>=(this.cash?.slot ?? 0)) this.cash={usdc:b.usdc,at,slot};
+      if (ch.solSlot>=ch.walletSlot()) this.resume(m);
     };
     ch.onUnlock=m=>{
       if (ch.fastPending().includes(m)) this.reconcile(m);
@@ -116,16 +117,19 @@ export class FastPath {
     if (this.ch.stopping || !this.tracked.size) return;
     const ws=new WebSocket(this.ch.c.ws,{handshakeTimeout:20_000});
     this.socket=ws;
-    const requests=new Map<number,string>(),subscriptions=new Map<number,string>();
-    let ack:NodeJS.Timeout,heartbeat:NodeJS.Timeout,missed=0;
+    const requests=new Map<number,{m:string;delay:number;ack:NodeJS.Timeout}>(),subscriptions=new Map<number,string>();
+    const retries=new Set<NodeJS.Timeout>();
+    let heartbeat:NodeJS.Timeout,missed=0,nextId=0;
+    const subscribe=(m:string,delay:number)=>{
+      if (ws!==this.socket || this.ch.stopping) return;
+      const id=++nextId,ack=setTimeout(()=>ws.terminate(),10_000);
+      requests.set(id,{m,delay,ack});
+      ws.send(JSON.stringify({jsonrpc:"2.0",id,method:"accountSubscribe",params:[m,{commitment:"confirmed",encoding:"base64"}]}));
+    };
     ws.on("pong",()=>{missed=0;});
     ws.on("open",()=>{
       if (ws!==this.socket) return;
-      for (const m of this.tracked.keys()) {
-        const id=requests.size+1; requests.set(id,m);
-        ws.send(JSON.stringify({jsonrpc:"2.0",id,method:"accountSubscribe",params:[m,{commitment:"confirmed",encoding:"base64"}]}));
-      }
-      ack=setTimeout(()=>{if (requests.size) ws.terminate();},10_000);
+      for (const m of this.tracked.keys()) subscribe(m,this.backoff);
       heartbeat=setInterval(()=>{if (missed>=2) ws.terminate();else {missed++;ws.ping();}},5000);
     });
     ws.on("message",data=>{
@@ -133,11 +137,15 @@ export class FastPath {
       try {
         const msg=JSON.parse(data.toString());
         if (requests.has(msg.id)) {
-          const m=requests.get(msg.id)!;requests.delete(msg.id);
+          const {m,delay,ack}=requests.get(msg.id)!;requests.delete(msg.id);clearTimeout(ack);
           if (msg.error || !Number.isSafeInteger(msg.result)) {
             this.skip(m,new URL(this.ch.c.ws).host+(Number.isSafeInteger(msg.error?.code) ? " RPC "+msg.error.code : ""));
+            if (msg.error && ![-32700,-32600,-32601,-32602].includes(msg.error.code)) {
+              const retry=setTimeout(()=>{retries.delete(retry);subscribe(m,Math.min(30_000,delay*2));},delay);
+              retries.add(retry);
+            }
           } else subscriptions.set(msg.result,m);
-          if (!requests.size) {clearTimeout(ack);this.backoff=1000;}
+          if (!requests.size && !retries.size) this.backoff=1000;
         } else if (msg.method==="accountNotification") {
           const m=subscriptions.get(msg.params.subscription);
           if (m) this.notice(m,msg.params.result);
@@ -146,7 +154,9 @@ export class FastPath {
     });
     ws.on("error",()=>ws.terminate());
     ws.on("close",()=>{
-      clearTimeout(ack);clearInterval(heartbeat);
+      for (const {ack} of requests.values()) clearTimeout(ack);
+      for (const retry of retries) clearTimeout(retry);
+      clearInterval(heartbeat);
       if (ws!==this.socket) return;
       this.socket=undefined;
       for (const [m,t] of this.tracked) {t.latest=undefined;t.queued=false;this.skip(m,"push feed disconnected");}
@@ -189,17 +199,25 @@ export class FastPath {
       if (ch.sending.has(m) || budget.pending) {t.queued=true;this.skip(m,"market transaction pending");return;}
       t.queued=false;
       const inv=t.inventory, hash=this.hash;
-      if (!inv || inv.slot<ch.confirmationSlot(m) || Date.now()-inv.at>c.staleSecs*1000) throw new Error("Inventory awaiting refresh");
+      if (!inv || inv.slot<ch.confirmationSlot(m)) {
+        t.queued=true;throw new Error("Inventory awaiting refresh");
+      }
+      if (Date.now()-inv.at>c.staleSecs*1000) throw new Error("Inventory awaiting refresh");
       if (!hash || Date.now()-hash.at>4000) throw new Error("Blockhash awaiting refresh");
       const e=this.registry.entries.find(e=>e.m===m)!;
       const legs=e.g ? this.registry.entries.filter(l=>l.g===e.g) : [e];
       const books=legs.map(l=>this.pm.cached(l.pm.token)), index=legs.indexOf(e);
       const sum=books.reduce((s,b)=>s+b.mid,0),raw=books[index].mid,target=e.g ? raw/sum : raw;
+      const snapshots=e.g ? legs.map(l=>{
+        const sibling=this.tracked.get(l.m),slow=sibling?.slowPool,push=sibling?.latest;
+        return slow && slow.slot>(push?.slot ?? -1) ? slow : push;
+      }) : undefined;
       const check=()=>{
         if (t.latest!==n || this.socket?.readyState!==WebSocket.OPEN || ch.stopping ||
             n.slot<=t.eligibleAfter || n.slot<(t.slowPool?.slot ?? -1) || Date.now()-hash.at>4000)
           throw new Error("Push snapshot superseded or expired");
         for (const [i,l] of legs.entries()) {
+          if (snapshots && (!snapshots[i] || snapshots[i].slot<ch.confirmationSlot(l.m))) throw new Error("Group pool awaiting refresh");
           const at=this.tracked.get(l.m)?.openAt, current=this.pm.cached(l.pm.token);
           if (!at || Date.now()-at>c.staleSecs*1000 || l.status!=="tracking" || l.statusMemo ||
               !this.registry.entries.some(r=>r.m===l.m && r.status==="tracking" && !r.statusMemo)) throw new Error("Market source awaiting validation");
@@ -213,10 +231,9 @@ export class FastPath {
       }
       const decidedAt=Date.now();
       let why=reason as string;
-      if (e.g) {
-        const total=legs.reduce((s,l)=>{
-          const sibling=this.tracked.get(l.m),slow=sibling?.slowPool,push=sibling?.latest;
-          const pool=slow && slow.slot>(push?.slot ?? -1) ? slow.pool : push?.pool;
+      if (snapshots) {
+        const total=snapshots.reduce((s,snapshot)=>{
+          const pool=snapshot?.pool;
           if (!pool || pool.resolved || marketState(pool).expired) throw new Error("Group pool awaiting refresh");
           return s+marketState(pool).price;
         },0);

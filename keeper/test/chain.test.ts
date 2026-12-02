@@ -23,6 +23,7 @@ async function setup(t: import("node:test").TestContext,dry = false) {
     direction:"usdcToYes",amountIn:100,minOutput:150})];
   ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
   ch.freeCash=async()=>1e9-ch.reservedCash();
+  ch.rpc.getBlockHeight=async()=>1;
   let height = 1;
   ch.rpc.getLatestBlockhashAndContext = async()=>({context:{slot:height},value:{
     blockhash:ch.client.marketPda(++height).toBase58(),lastValidBlockHeight:100}});
@@ -69,18 +70,25 @@ test("push copies use identical signed bytes, drop wrong-genesis endpoints and i
   await ch.ready(m.toBase58());assert.equal(ch.account(buy.m).exposure,100);
   await ch.send(buy,ixs,{cost:100});assert.deepEqual(extras,[valid]);
 });
-test("identical signed bytes cannot debit twice across fast and slow paths",async t=>{
+test("buy, claim, identical buy stays deduplicated across paths and restart until blockhash expiry",async t=>{
   for (const firstFast of [true,false]) {
     const {ch,buy,ixs}=await setup(t),hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
-    let reads:unknown, sends=0;
+    let reads:unknown, sends=0,height=hash.value.lastValidBlockHeight;
+    ch.rpc.getBlockHeight=async()=>height;
     ch.rpc.getLatestBlockhashAndContext=async opts=>{reads=opts;return {...hash,context:{slot:40}};};
     ch.rpc.sendRawTransaction=async()=>{sends++;return "signature";};
     ch.rpc.getSignatureStatuses=async()=>({context:{slot:40},value:[{slot:40,confirmationStatus:"confirmed",confirmations:1,err:null}]});
     const fast={hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100};
     await ch.send(buy,ixs,{cost:100,fast:firstFast?fast:undefined});await ch.ready(buy.m);
+    const first=Object.keys(ch.account(buy.m).landedSignatures!)[0];
+    await ch.send({...buy,k:"claim"},[]);await ch.load();
+    assert.equal(Object.keys(ch.account(buy.m).landedSignatures!).length,2);
     await assert.rejects(ch.send(buy,ixs,{cost:100,fast:firstFast?undefined:fast}),/fresh signing blockhash/);
     if (firstFast) assert.deepEqual(reads,{commitment:"confirmed",minContextSlot:40});
-    assert.equal(sends,1);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).pending,undefined);
+    assert.equal(sends,2);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).pending,undefined);
+    height++;hash.value={blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:height+100};
+    await ch.send(buy,ixs,{cost:100});assert.equal(ch.account(buy.m).landedSignatures![first],undefined);
+    assert.equal(Object.keys(ch.account(buy.m).landedSignatures!).length,1);
   }
 });
 test("concurrent positive-cost reservations enforce wallet cash and the top-up reserve",async t=>{
@@ -159,7 +167,7 @@ test("ambiguous send reserves the spend across restart until confirmed, without 
   restored.rpc.getSignatureStatuses = async()=>({context:{slot:2},value:[{slot:2,confirmations:1,
     confirmationStatus:"confirmed",err:null}]});
   await restored.ready(m.toBase58()); await restored.ready(m.toBase58());
-  assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2,landedSignature:ch.account(m.toBase58()).pending!.signature}); assert.equal(sends,1);
+  assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2,landedSignatures:{[ch.account(m.toBase58()).pending!.signature]:100}}); assert.equal(sends,1);
 });
 test("swap signing and its persisted reservation use the final prepared amount and output floor",async t=>{
   const {ch,key,c,file,m,buy,ixs}=await setup(t);

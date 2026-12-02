@@ -93,12 +93,14 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     return sizeTrade(m,ref,inv,limits,now(),aligning ? Math.max(0,room) : undefined);
   }
   async function trade(e: Entry, m: MarketAccount, price: Price, aligning: boolean, sum?: number,
-      groupRef?:()=>Promise<{price:Price;rawRef:number;rawSum:number;oldest:number;recheck:()=>Promise<void>;sum?:number;market?:MarketAccount}>,correction=false) {
+      groupRef?:()=>Promise<{price:Price;rawRef:number;rawSum:number;oldest:number;recheck:()=>Promise<void>;checkSlots:()=>void;sum:number;market:MarketAccount}>,correction=false) {
     const key=new PublicKey(e.m);
     const preview=await sized(e,m,price.mid,aligning,correction,sum);
     if (!preview.trade) { log("skip",{m:e.m,reason:preview.reason,ref:price.mid,pool:marketState(m).price}); return false; }
+    let checkSlots:(()=>void)|undefined;
     const prepareSwap=async()=>{
       const group=await groupRef?.();
+      checkSlots=group?.checkSlots;
       const latest=group?.price ?? await pm.usable(e.pm.token);
       const current=group?.market ?? await ch.market(key);
       if (!current) throw new Error("Market missing before swap");
@@ -107,10 +109,10 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       const rejection=quality(latest,c);
       if (rejection) throw new Error(rejection);
       let why=aligning ? "align group leg to Polymarket at open" : reason;
-      if (sum!==undefined) {
-        const before=group?.market ? group.sum! : sum-preview.trade!.pool+t.pool;
+      if (group) {
+        const before=group.sum;
         why+=", group sum "+before.toFixed(4)+" -> "+(before-t.pool+t.quote.priceAfter).toFixed(4);
-      } else if (e.g) why+=", group sum unavailable";
+      }
       if (group) why+=", raw ref sum "+group.rawSum.toFixed(4)+", normalized sum 1.0000, normalized target "+latest.mid.toFixed(4);
       const ix=await client.ix.swap({signer,market:key,creatorAuthority:signer,direction:t.direction,
         amountIn:t.amountIn,minOutput:t.minOutput});
@@ -120,7 +122,8 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
         cost:t.free ? 0 : t.amountIn,align:aligning && !t.free ? t.amountIn : 0,
         validUntil:Math.min(current.endTs.toNumber()*1000,(group?.oldest ?? latest.observedAt)+c.staleSecs*1000)};
     };
-    await ch.send(action("trade",e.m,preview.reason,price.mid,preview.trade.pool,preview.trade.quote.priceAfter),[],{prepareSwap});
+    await ch.send(action("trade",e.m,preview.reason,price.mid,preview.trade.pool,preview.trade.quote.priceAfter),[],{prepareSwap,
+      beforeSubmit:groupRef ? async()=>{checkSlots?.();} : undefined});
     return true;
   }
   async function manual(entries: Entry[], why: string) {
@@ -242,9 +245,16 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     }
     type Refs=Awaited<ReturnType<typeof references>>;
     const forLeg=(i:number,verify?: (latest:Refs)=>Promise<void>)=>async()=>{
-      const latest=await references(); await verify?.(latest);
+      const latest=await references(),slots=legs.map(leg=>ch.confirmationSlot(leg.m));
+      await refreshPools();
+      const total=sum();
+      if (total===undefined) throw new Error("Group pool awaiting refresh");
+      const checkSlots=()=>{
+        if (legs.some((leg,j)=>slots[j]<ch.confirmationSlot(leg.m))) throw new Error("Group pool awaiting refresh");
+      };
+      await verify?.(latest);checkSlots();
       return {price:latest.targets[i],rawRef:latest.raw[i].mid,rawSum:latest.rawSum,oldest:Math.min(...latest.raw.map(p=>p.observedAt)),
-        recheck:()=>revalidate(legs,latest.raw),sum:sum(),market:verify ? markets[i] : undefined};
+        recheck:()=>revalidate(legs,latest.raw),checkSlots,sum:total,market:markets[i]!};
     };
     let initial:Refs|undefined;
     await guard(g,async()=>{initial=await references();});
@@ -300,7 +310,6 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     if (!aligning || !fundingGate(refs.targets)) {
       const best=await bestCorrection(refs.targets);
       if (best>=0) await trade(legs[best],markets[best]!,refs.targets[best],aligning,sum(),forLeg(best,async latest=>{
-        await refreshPools();
         if (await bestCorrection(latest.targets)!==best) throw new Error("Group correction changed before submission");
       }),true);
       if (aligning) log("aligning",{g,reason:"individual or aggregate gap outside funding band"});

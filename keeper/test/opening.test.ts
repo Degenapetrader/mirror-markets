@@ -12,7 +12,7 @@ import { Registry } from "../src/registry.ts";
 import { Polymarket, parseMarket } from "../src/polymarket.ts";
 import { refreshMirrors } from "../src/mirror.ts";
 
-test("registry intent recovers a standalone create and seed without rediscovery or a live price",async t=>{
+test("registry intent recovers a standalone create and seed when a live midpoint returns to bootstrap odds",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-opening-"));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
@@ -30,13 +30,17 @@ test("registry intent recovers a standalone create and seed without rediscovery 
     const disk=new Registry(c.registry,false); await disk.load();
     assert.equal(disk.entries[0].m,memo.m); assert.equal(disk.entries[0].status,"opening");
     if (memo.k==="create") { created=true; creates++; throw new Error("crash after create"); }
-    if (memo.k==="deposit") { deposited=opts!.cost!; seeds++; throw new Error("crash after seed"); }
+    if (memo.k==="deposit") { assert.equal(memo.ref,.509); deposited=opts!.cost!; seeds++; throw new Error("crash after seed"); }
     assert.fail("unexpected action");
   };
   await refreshMirrors(ch,pm,r); assert.equal(creates,1); assert.equal(deposited,0);
   await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[]}));
-  pm.price=async()=>assert.fail("unexpected book read");
-  await r.load(); await refreshMirrors(ch,pm,r); assert.equal(deposited,c.seed);
+  pm.price=async()=>({time:Date.now(),bid:.519,ask:.521,mid:.52});
+  await r.load(); await refreshMirrors(ch,pm,r);
+  assert.equal(deposited,0); assert.equal(r.entries[0].status,"opening");
+  pm.price=async()=>({time:Date.now(),bid:.508,ask:.510,mid:.509});
+  await refreshMirrors(ch,pm,r); assert.equal(deposited,c.seed);
+  pm.price=async()=>assert.fail("already funded pool needs no book");
   await r.load(); assert.equal(r.entries[0].status,"opening");
   await refreshMirrors(ch,pm,r); await r.load();
   assert.equal(r.entries[0].status,"tracking"); assert.equal(creates,1); assert.equal(seeds,1);
@@ -61,7 +65,7 @@ test("expired group attaches created slots without a deposit and settles only a 
   const id=(...parts:string[])=>createHash("sha256").update(JSON.stringify(parts)).digest().readBigUInt64LE();
   const g=ch.client.groupPda(id(signer,"group","fixture")).toBase58();
   const plan=["a","b"].map((cond,index)=>({v:1,k:"mirror",m:ch.client.marketPda(id(signer,g,cond)).toBase58(),
-    g,label:cond,status:"opening",pm:{cond,slug:cond,token:cond},opening:{end,ref:.5,group:{slug:"fixture",name:"Fixture",index,count:2}}}));
+    g,label:cond,status:"opening",pm:{cond,slug:cond,token:cond},opening:{end,ref:index?.3:.7,group:{slug:"fixture",name:"Fixture",index,count:2}}}));
   pm.market=async slug=>parseMarket({slug,question:slug,conditionId:slug,closed:true,endDate:new Date(end*1000).toISOString(),
     outcomes:["Yes","No"],clobTokenIds:[slug,"other"],outcomePrices:slug==="a"?["1","0"]:["0","1"],umaResolutionStatus:"resolved"});
   for (const missing of [true,false]) {
@@ -76,8 +80,9 @@ test("expired group attaches created slots without a deposit and settles only a 
     const actions:string[]=[];
     ch.send=async(memo,ixs,opts)=>{
       const index=plan.findIndex(e=>e.m===memo.m);
-      actions.push(memo.why);assert.equal(memo.k,"settle");
-      if (memo.why==="attach leg for settlement") {
+      actions.push(memo.why);
+      if (memo.why==="attach expired leg (no deposit)") {
+        assert.equal(memo.k,"create"); assert.equal(memo.ref,plan[index].opening.ref);
         assert.equal(ixs.length,1);assert.equal(opts?.cost,0);
         header.legs[index]=new PublicKey(memo.m); markets[index].group=new PublicKey(g);
       } else if (memo.why==="record final group winner") header.resolved=true;
@@ -87,7 +92,7 @@ test("expired group attaches created slots without a deposit and settles only a 
     await refreshMirrors(ch,pm,r); assert.equal(r.entries[0].status,missing?"manual":"tracking");
     assert.equal(r.entries[1].status,"tracking");await track(ch,pm,r);
     assert.deepEqual(r.entries.map(e=>e.status),missing?["manual","manual"]:["settled","settled"]);
-    assert.equal(actions.filter(a=>a==="attach leg for settlement").length,missing?1:2);
+    assert.equal(actions.filter(a=>a==="attach expired leg (no deposit)").length,missing?1:2);
     assert.equal(header.resolved,!missing);
   }
 });

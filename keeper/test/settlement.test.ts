@@ -44,8 +44,15 @@ test("closed ambiguous binary goes manual, exact final binary settles, claims re
     if(memo.why==="redeem settled outcomes"){assert.equal(opts?.cost,-payout); payout=0;}
     return 52;
   };
-  sources.forEach(p=>{p.uma="proposed";}); await track(ch,pm,r);
-  assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]); assert.equal(decisions.length,0);
+  sources.forEach(p=>{p.uma="proposed";});
+  const finalBalances=ch.balances, finalSend=ch.send, finalLp=ch.client.fetchLpPosition;
+  ch.client.fetchLpPosition=async k=>k.toBase58()===r.entries[1].m ? {...lp,excessNo:bn(2e6)} : null;
+  ch.balances=async k=>({yes:k.toBase58()===r.entries[1].m?1e6:0,no:1e6,usdc:0});
+  ch.send=async memo=>{decisions.push(memo.why);return 52;};
+  await track(ch,pm,r);
+  assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]);
+  assert.deepEqual(decisions,["claim accrued LP outcomes","redeem matched YES and NO"]);
+  decisions.length=0; ch.balances=finalBalances; ch.send=finalSend; ch.client.fetchLpPosition=finalLp;
   sources.forEach(p=>{p.uma="resolved";}); await track(ch,pm,r);
   assert.deepEqual(r.entries.map(e=>e.status),["manual","settled"]);
   assert.deepEqual(decisions,["final Polymarket result","claim accrued LP outcomes","redeem settled outcomes"]);

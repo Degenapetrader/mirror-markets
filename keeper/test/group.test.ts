@@ -16,6 +16,7 @@ import type { Action } from "../src/memo.ts";
 const {bn}:typeof import("@pm-amm/sdk") = createRequire(import.meta.url)("@pm-amm/sdk");
 
 test("real SDK packets with mocked reads and execution open, align, fund and cascade one complete group",async t=>{
+  t.mock.method(globalThis,"fetch",async()=>assert.fail("unexpected network access in group fixture"));
   const dir = await mkdtemp(join(root,"keeper","test-group-"));
   t.after(async()=>{ await rm(dir,{recursive:true,force:true}); });
   const c = config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
@@ -57,15 +58,21 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     m.reserveNo = fixed(l*(z*capitalPhi(z)+phi(z))); m.reserveYes = fixed(l*(z*capitalPhi(z)+phi(z)-z));
     m.lZero = fixed(l/Math.sqrt(end-m.lastAccrualTs.toNumber()));
   };
-  let interruptHeader=true, interruptSeed=true, changedBook=false, changedPool=false;
+  let interruptHeader=true, interruptSeed=true, changedBook=false, changedPool=false, resizedPool=false;
   ch.send = async (memo,ixs,opts={})=>{
     if (memo.k==="status") throw new Error("unexpected action in SDK fixture");
     if (changedBook && opts.beforeSubmit) shift=.003;
     const moved=memo.k==="deposit" ? r.entries.find(e=>e.m!==memo.m)?.m : memo.m;
     const accountBefore=moved ? markets.get(moved) : undefined;
     const previous=accountBefore && {...accountBefore};
-    if (opts.beforeSubmit && changedPool && accountBefore) setPrice(accountBefore,memo.k==="trade"?memo.ref!:.9);
-    try { await opts.beforeSubmit?.(); } finally {
+    if ((opts.prepareSwap || opts.beforeSubmit) && changedPool && accountBefore) setPrice(accountBefore,memo.k==="trade"?memo.ref!:.9);
+    if (opts.prepareSwap && resizedPool && accountBefore) {setPrice(accountBefore,.58); shift=.008;}
+    try {
+      if (opts.prepareSwap) {
+        const swap=await opts.prepareSwap(); memo=swap.memo; ixs=swap.ixs; opts={...opts,...swap};
+      }
+      await opts.beforeSubmit?.();
+    } finally {
       shift=0; if (changedPool && previous && accountBefore) Object.assign(accountBefore,previous);
     }
     if (memo.why==="open group at equal odds" && interruptHeader) throw new Error("429 before header");
@@ -96,8 +103,9 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
         group!.legs[e.opening!.group!.index]=new PublicKey(memo.m); markets.get(memo.m)!.group=new PublicKey(e.g!);
       }
     } else if (memo.k==="trade") {
-      assert.ok(memo.why.includes("raw ref sum "+rawScale.toFixed(4)+", normalized sum 1.0000"));
-      assert.ok(Math.abs(memo.ref!-(memo.m===r.entries[0].m ? .7:.3))<1e-8);
+      const add=resizedPool?.008:0, total=rawScale+2*add;
+      assert.ok(memo.why.includes("raw ref sum "+total.toFixed(4)+", normalized sum 1.0000"));
+      assert.ok(Math.abs(memo.ref!-(rawScale*(memo.m===r.entries[0].m ? .7:.3)+add)/total)<=.00005);
       setPrice(markets.get(memo.m)!,memo.after!);
     } else if (memo.k==="settle") {
       if (memo.why==="record final group winner") { group!.resolved=true; group!.winningLeg=0; }
@@ -123,9 +131,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100));
   c.alignMax = 40e6;
-  changedBook=true; await track(ch,pm,r);
-  assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100));
-  changedBook=false; changedPool=true; await track(ch,pm,r);
+  changedPool=true; await track(ch,pm,r);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100)); changedPool=false;
   const fetchMarket=client.fetchMarket; let failFirst=true;
   client.fetchMarket=async k=>{
@@ -150,14 +156,60 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   rawScale=1.15;
   const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
-  setPrice(markets.get(r.entries[0].m)!,.6); await track(ch,pm,r);
+  setPrice(markets.get(r.entries[0].m)!,.6); resizedPool=true; await track(ch,pm,r); resizedPool=false;
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades+1);
+  assert.equal(calls.filter(c=>c.k==="trade").at(-1)!.pool,.58);
+  assert.notEqual(calls.filter(c=>c.k==="trade").at(-1)!.ref,.7);
+  await r.status(r.entries.map(e=>e.m),"aligning","interrupted funding");
+  const last=r.entries[1].m; deposits.set(last,c.openSeed);
+  ch.ready=async m=>{if(m===last) deposits.set(last,c.openSeed+c.seed);};
+  const livePrice=pm.price; pm.price=async()=>assert.fail("alignment started before funded recovery");
+  const beforeRecovery=calls.length; await track(ch,pm,r); pm.price=livePrice;
+  assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]); assert.equal(calls.length,beforeRecovery);
+  ch.ready=async()=>{};
+  // Both deviations are below the normal free threshold; their sum exceeds the funding band.
+  for (const [i,e] of r.entries.entries()) setPrice(markets.get(e.m)!,[.706,.305][i]);
+  const oldBalances=ch.balances;
+  ch.balances=async()=>({yes:1e6,no:0,usdc:200e6});
+  const beforeFree=calls.length, spend=r.entries.map(e=>ch.account(e.m).exposure);
+  await track(ch,pm,r); ch.balances=oldBalances;
+  assert.equal(calls.length,beforeFree+1); assert.equal(calls.at(-1)!.m,r.entries[0].m);
+  assert.ok(calls.at(-1)!.after!>=.7 && calls.at(-1)!.after!<.706);
+  assert.deepEqual(r.entries.map(e=>ch.account(e.m).exposure),spend);
+  // Correct just the aggregate excess when the individual target would overshoot 100%.
+  for (const [i,e] of r.entries.entries()) setPrice(markets.get(e.m)!,[.726,.285][i]);
+  const normalGap=c.freeGap; c.freeGap=3;
+  ch.balances=async()=>({yes:1e6,no:0,usdc:0});
+  const beforeLimited=calls.length;
+  await track(ch,pm,r); c.freeGap=normalGap; ch.balances=oldBalances;
+  assert.equal(calls.length,beforeLimited+1); assert.ok(Math.abs(calls.at(-1)!.after!-.715)<.0001);
+  for (const [i,e] of r.entries.entries()) setPrice(markets.get(e.m)!,[.65,.35][i]);
+  let bookReads=0;
+  pm.price=async token=>{
+    if (++bookReads<=2) {
+      const mid=rawScale*(token===gamma[0].token?.65:.35);
+      return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()-c.staleSecs*500-100};
+    }
+    return livePrice(token);
+  };
+  const beforeRefresh=calls.length; await track(ch,pm,r); pm.price=livePrice;
+  assert.equal(calls.length,beforeRefresh+2);
   const header = await ch.group(new PublicKey(r.entries[0].g!));
   header!.endTs = bn(Math.floor(Date.now()/1000)-1);
   for(const [i,m] of gamma.entries()){ m.closed=true; m.prices=i?["0","1"]:["1","0"]; m.uma="disputed"; }
-  await track(ch,pm,r); assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]);
+  ch.balances=async()=>({yes:1e6,no:1e6,usdc:0});
+  const beforeWait=calls.length; await track(ch,pm,r);
+  assert.deepEqual(calls.slice(beforeWait).map(m=>m.k),["redeem","redeem"]);
+  assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]); ch.balances=oldBalances;
   gamma.forEach(m=>{m.uma="resolved";});
+  let slot=0, checked=false;
+  ch.ready=async m=>{if(m===r.entries[0].m) slot=77;};
+  ch.confirmationSlot=(...keys)=>keys.includes(r.entries[0].g!)?slot:0;
+  ch.group=async(_,minSlot)=>{
+    if (minSlot===77) {checked=true;return {...header!,resolved:true,winningLeg:0};}
+    return header;
+  };
   await track(ch,pm,r);
   assert.deepEqual(r.entries.map(e=>e.status),["settled","settled"]);
-  assert.deepEqual(calls.filter(c=>c.k==="settle").map(c=>c.ref),[1,1,0]);
+  assert.ok(checked); assert.deepEqual(calls.filter(c=>c.k==="settle").map(c=>c.ref),[1,0]);
 });

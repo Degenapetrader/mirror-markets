@@ -74,7 +74,7 @@ function bookTime(ts: unknown) {
 }
 function top(bid: number, ask: number, ts: unknown) {
   const time = bookTime(ts);
-  if (bid < 0 || ask > 1 || bid > ask) throw new Error("Invalid CLOB book");
+  if (bid <= 0 || ask >= 1 || bid > ask) throw new Error("Invalid CLOB book");
   return { bid, ask, mid: (bid+ask)/2, time };
 }
 export function parseBook(raw: unknown) {
@@ -149,7 +149,7 @@ export class Polymarket {
   }
   private connect() {
     if (this.stopped || !this.tokens.size || this.socket || this.reconnect) return;
-    const ws = new WebSocket("wss://ws-subscriptions-clob.polymarket.com/ws/market");
+    const ws = new WebSocket("wss://ws-subscriptions-clob.polymarket.com/ws/market",{handshakeTimeout:20_000});
     this.socket = ws;
     ws.on("open", () => {
       ws.send(JSON.stringify({type:"market", assets_ids:[...this.tokens]}));

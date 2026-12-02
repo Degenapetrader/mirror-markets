@@ -51,7 +51,7 @@ test("no trade below thresholds, inside band, at expiry or with unusable inputs"
     const {lEff,x,y} = marketState(market(),at);
     assert.deepEqual([lEff,x,y],[0,0,0]);
   }
-  assert.equal(sizeTrade(market(),.7,inv,limits,clock+9940).trade,null);
+  assert.equal(sizeTrade(market(),.7,inv,limits,clock+9910).trade,null);
   assert.equal(sizeTrade({...market(),resolved:true},.7,inv,limits,clock).trade,null);
   assert.equal(sizeTrade(market(),.7,{...inv,usdc:NaN},limits,clock).trade,null);
 });
@@ -62,11 +62,22 @@ test("an execution just across the reference fails its output floor in each dire
     let low=0,high=.5;
     for(let i=0;i<42;i++) {
       const mid=(low+high)/2;
-      const q=quoteSwap(market(sign*mid),t.direction,t.amountIn,clock+60);
+      const q=quoteSwap(market(sign*mid),t.direction,t.amountIn,clock+90);
       if(sign*(q.priceAfter-ref)>0) high=mid; else low=mid;
     }
-    const crossed=quoteSwap(market(sign*(high+.000001)),t.direction,t.amountIn,clock+60);
+    const crossed=quoteSwap(market(sign*(high+.000001)),t.direction,t.amountIn,clock+90);
     assert.ok(crossed.out>=Math.floor(t.quote.out*.99)); assert.ok(crossed.out<t.minOutput);
+  }
+});
+test("rounded crossing floor backs off the price-limited input in a thin pool",()=>{
+  const depth=20, m={...market(),lZero:fixed(depth/100),reserveYes:fixed(depth*phi(0)),reserveNo:fixed(depth*phi(0))};
+  for (const ref of [.75,.25]) {
+    const sign=ref>.5?1:-1, t=sizeTrade(m,ref,inv,{...limits,band:0},clock).trade!;
+    assert.equal(t.amountIn,7); assert.equal(t.quote.out,11); assert.equal(t.minOutput,11);
+    const larger=quoteSwap(m,t.direction,8,clock+90);
+    assert.ok(sign*(larger.priceAfter-ref)<0);
+    assert.ok(t.minOutput>=Math.floor(t.quote.out*.99));
+    assert.ok(sign*(quoteSwap(m,t.direction,t.amountIn,clock+90).priceAfter-ref)<0);
   }
 });
 test("accrual clamps both extreme prices and rebuilds on-curve reserves; zero depth has no quote",()=>{

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { heartbeat, dailySlugs, parseEvent, parseMarket, resolution, parseBook, quality, updateBooks, Polymarket, type Price } from "../src/polymarket.ts";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
+import https from "node:https";
 import { config } from "../src/config.ts";
 
 const fixture = (name:string) => JSON.parse(readFileSync(new URL("./fixtures/"+name+".json",import.meta.url),"utf8"));
@@ -37,6 +38,26 @@ test("two unanswered heartbeats terminate the socket; PONG resets the deadline",
   t.mock.timers.tick(5000); assert.equal(pings,2); ws.emit("message","PONG");
   t.mock.timers.tick(5000); t.mock.timers.tick(5000); assert.equal(terminated,0);
   t.mock.timers.tick(5000); assert.equal(terminated,1); clearInterval(timer);
+});
+test("the WebSocket handshake has a 20 second request timeout",t=>{
+  const pm=new Polymarket(config({}));
+  let timeout;
+  t.mock.method(https,"request",(options:{timeout:number})=>{
+    timeout=options.timeout; throw new Error("intercepted handshake");
+  });
+  assert.throws(()=>pm.subscribe(["101"]),/intercepted handshake/);
+  assert.equal(timeout,20_000);
+});
+test("boundary bid or ask invalidates the book until a fresh two-sided update",()=>{
+  const cache=new Map<string,Price>(), time=Number(book.timestamp);
+  for (const [bid,ask] of [["0","0.01"],["0.99","1"]]) {
+    const invalid={...book,timestamp:time+1,bids:[{price:bid,size:"1"}],asks:[{price:ask,size:"1"}]};
+    assert.throws(()=>parseBook(invalid),/Invalid CLOB book/);
+    updateBooks(cache,book);
+    updateBooks(cache,{event_type:"price_change",timestamp:time+1,price_changes:[{asset_id:"101",best_bid:bid,best_ask:ask}]});
+    updateBooks(cache,book); assert.deepEqual(cache.get("101"),{time:time+1});
+    updateBooks(cache,{...book,timestamp:time+2}); assert.equal(cache.get("101")?.mid,.59); cache.clear();
+  }
 });
 test("daily slugs use the current and next Eastern noon opening timestamps",()=>{
   const winter = new Date("2026-12-02T12:00:00Z");

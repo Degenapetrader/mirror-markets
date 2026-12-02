@@ -130,25 +130,30 @@ export class Chain {
     await this.finish(m,p,!s.err,s.slot);
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options: {
-    mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number
+    mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number;
+    prepareSwap?:()=>Promise<{memo:Action;ixs:TransactionInstruction[];cost:number;align:number;validUntil:number}>
   } = {}) {
-    const m = memo.m, cost = options.cost ?? 0, align = options.align ?? 0;
+    const m = memo.m;
     let original = this.state.accounts[m];
     const a = original ? this.account(m) : {exposure:0, alignedSpend:0};
     if (memo.k==="status" && !a.pending && a.status===memo.status) return a.confirmedSlot;
     if (!this.c.dry && memo.k !== "create" && !(memo.k==="status" && (memo.status==="opening" || memo.status==="manual")) && !this.state.accounts[m])
       throw new Error("Missing keeper accounting for " + m);
     if (a.pending) throw new Error("Previous transaction pending");
-    if (!Number.isSafeInteger(cost) || !Number.isSafeInteger(align) || align < 0 ||
-        (cost > 0 && a.exposure + cost > this.c.maxExposure) || (align > 0 && a.alignedSpend + align > this.c.alignMax) ||
-        (memo.k === "trade" && cost > this.c.maxTrade)) throw new Error("Market capital cap");
-    const tx = buildTransaction(this.signer, ixs, options.mapping ? [options.mapping,memo] : [memo]);
-    log(this.c.dry ? "dry_run" : "decision", {memo, mapping:options.mapping, cost, align});
-    if (this.c.dry) { await options.beforeSubmit?.(); return; }
     let previous = "";
     for (let attempt = 0; attempt < 2; attempt++) {
       if (this.stopping) throw new Error("Keeper stopping");
-      const latest = await this.rpc.getLatestBlockhashAndContext("confirmed");
+      const latest = this.c.dry ? undefined : await this.rpc.getLatestBlockhashAndContext("confirmed");
+      const swap=await options.prepareSwap?.();
+      if (swap) { memo=swap.memo; ixs=swap.ixs; }
+      const cost=swap?.cost ?? options.cost ?? 0, align=swap?.align ?? options.align ?? 0;
+      const validUntil=swap?.validUntil ?? options.validUntil;
+      if (!Number.isSafeInteger(cost) || !Number.isSafeInteger(align) || align < 0 ||
+          (cost > 0 && a.exposure + cost > this.c.maxExposure) || (align > 0 && a.alignedSpend + align > this.c.alignMax) ||
+          (memo.k === "trade" && cost > this.c.maxTrade)) throw new Error("Market capital cap");
+      const tx = buildTransaction(this.signer, ixs, options.mapping ? [options.mapping,memo] : [memo]);
+      log(this.c.dry ? "dry_run" : "decision", {memo, mapping:options.mapping, cost, align});
+      if (!latest) { await options.beforeSubmit?.(); return; }
       const b = latest.value;
       if (b.blockhash === previous) throw new Error("Fresh retry blockhash unavailable");
       previous = b.blockhash;
@@ -164,7 +169,7 @@ export class Chain {
       });
       try {
         await options.beforeSubmit?.();
-        if (options.validUntil !== undefined && Date.now() >= options.validUntil)
+        if (validUntil !== undefined && Date.now() >= validUntil)
           throw new Error("Trade decision expired before submission");
       } catch (e) {
         await this.finish(m,pending,false); // The signed bytes have never been submitted.

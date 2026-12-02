@@ -73,13 +73,18 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       const p=await pm.market(e.pm.slug);
       if (p.cond!==e.pm.cond || p.token!==e.pm.token) throw new Error("Gamma identity differs from opening plan");
       settlement=p.closed || end<=Math.floor(Date.now()/1000);
+      if (!settlement && existing && !group) {
+        ref=(await pm.usable(e.pm.token)).mid;
+        if (Math.abs(ref-price)*100 > ch.c.band+0.5+1e-12)
+          throw new Error("Resumed seed deferred: reference outside bootstrap band");
+      }
       if (!settlement) ixs.push(await client.ix.depositLiquidity({signer:authority,market:key,amount}));
     }
     if (group && !slot?.equals(key)) ixs.push(await client.ix.attachLegToGroup({authority,market:key,
       group:new PublicKey(e.g!),legIndex:group.index}));
     const cost=deposited || settlement ? 0 : amount;
-    if (ixs.length) await ch.send(action(settlement?"settle":"deposit",e.m,settlement ? "attach leg for settlement" :
-      group ? "seed and attach group leg" : "seed mirror",settlement?null:ref,price,price),ixs,
+    if (ixs.length) await ch.send(action(settlement?"create":"deposit",e.m,settlement ? "attach expired leg (no deposit)" :
+      group ? "seed and attach group leg" : "seed mirror",settlement?opening.ref:ref,price,price),ixs,
       {cost,expectedDeposit:cost ? deposited+cost : undefined,validUntil:cost ? end*1000 : undefined});
     if (!ch.c.dry) await registry.status([e.m],settlement || !group ? "tracking" : "aligning",
       settlement ? "opening ended; awaiting settlement" : "opening seed confirmed");

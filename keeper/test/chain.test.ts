@@ -45,6 +45,29 @@ test("ambiguous send reserves the spend across restart until confirmed, without 
   await restored.ready(m.toBase58()); await restored.ready(m.toBase58());
   assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2}); assert.equal(sends,1);
 });
+test("swap signing and its persisted reservation use the final prepared amount and output floor",async t=>{
+  const {ch,key,c,file,m,buy,ixs}=await setup(t);
+  let prepared=0;
+  const final=action("trade",buy.m,"buy underpriced outcome with mUSDC",.65,.53,.645);
+  ch.rpc.sendRawTransaction=async bytes=>{
+    const tx=Transaction.from(bytes), ix=tx.instructions.at(-2)!;
+    assert.ok(tx.verifySignatures()); assert.equal(prepared,1);
+    assert.deepEqual(JSON.parse(tx.instructions.at(-1)!.data.toString()),final);
+    assert.equal(ix.data.readBigUInt64LE(ix.data.length-16),73n);
+    assert.equal(ix.data.readBigUInt64LE(ix.data.length-8),91n);
+    const disk=new Chain(c,key,file); await disk.load();
+    const pending=disk.account(buy.m).pending!;
+    const {utils}=createRequire(import.meta.url)("@anchor-lang/core");
+    assert.equal(pending.signature,utils.bytes.bs58.encode(tx.signature)); assert.equal(pending.cost,73);
+    throw new Error("ambiguous send");
+  };
+  await assert.rejects(ch.send(buy,ixs,{cost:100,prepareSwap:async()=>{
+    prepared++;
+    const swap=await ch.client.ix.swap({signer:key.publicKey,creatorAuthority:key.publicKey,market:m,
+      direction:"usdcToYes",amountIn:73,minOutput:91});
+    return {memo:final,ixs:[swap],cost:73,align:0,validUntil:Date.now()+1000};
+  }}),/ambiguous send/);
+});
 test("a definite simulation failure gets at most one newly signed retry",async t=>{
   const {ch,m,buy,ixs} = await setup(t);
   const hashes: (string|undefined)[] = [];

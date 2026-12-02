@@ -11,6 +11,7 @@ import { action, type Entry } from "./memo.ts";
 import { refreshMirrors } from "./mirror.ts";
 import { Polymarket, quality, resolution, type Price } from "./polymarket.ts";
 import { Registry, atomicJson, readJson } from "./registry.ts";
+import { topUp } from "./cash.ts";
 import { sizeTrade } from "./sizing.ts";
 import { loadWallet } from "./wallet.ts";
 
@@ -30,7 +31,7 @@ function residuals(m: MarketAccount, lp: LpPositionAccount, at: number) {
 export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
   const c = ch.c, client = ch.client, signer = ch.signer;
   async function pool(key: PublicKey) {
-    await ch.ready(key.toBase58());
+    await ch.ready(key.toBase58(),true);
     const a = await ch.market(key);
     if (!a) throw new Error("Missing pm-AMM market");
     return a;
@@ -40,14 +41,15 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     if (p.token !== e.pm.token || p.cond !== e.pm.cond) throw new Error("Gamma identity differs from registry");
     return p;
   }
-  async function maintain(e: Entry, m: MarketAccount, ref: number | null, waiting=false) {
+  async function maintain(e: Entry, m: MarketAccount, ref: number | null, waiting=false,target?:number) {
     const key = new PublicKey(e.m), state = marketState(m), pool = state.price;
+    const targetWhy=target===undefined ? "" : ", normalized target "+target.toFixed(4);
     const lp = await ch.lp(key);
     let claimSlot;
     if (lp && !lp.shares.isZero()) {
       const r = residuals(m,lp,now());
       if (r.yes*pool+r.no*(1-pool) >= 1e6)
-        claimSlot = await ch.send(action("claim",e.m,"claim accrued LP outcomes",ref,pool,null),
+        claimSlot = await ch.send(action("claim",e.m,"claim accrued LP outcomes"+targetWhy,ref,pool,null),
           [...ch.atas(key),await client.ix.claimLpResiduals({signer,market:key})]);
     }
     const b = await ch.balances(key,claimSlot);
@@ -58,7 +60,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
       if (!c.dry) await registry.status([e.m],"settled","settlement and claims confirmed");
     } else if (Math.min(b.yes,b.no) >= 1e6) {
       const amount = Math.min(b.yes,b.no);
-      await ch.send(action("redeem",e.m,"redeem matched YES and NO",ref,pool,pool),
+      await ch.send(action("redeem",e.m,"redeem matched YES and NO"+targetWhy,ref,pool,pool),
         [...ch.atas(key),await client.ix.redeemPair({signer,market:key,amount})],{cost:-amount});
     }
   }
@@ -66,6 +68,11 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     const latest = await pm.usable(e.pm.token);
     if (Math.abs(latest.mid-quoted.mid) > .0025+Number.EPSILON) throw new Error("Reference moved before submission");
     return latest;
+  }
+  async function revalidate(entries:Entry[],quoted:Price[]) {
+    const current=await Promise.all(entries.map(e=>pm.usable(e.pm.token)));
+    if (current.some((p,i)=>p.bid!==quoted[i].bid || p.ask!==quoted[i].ask || p.mid!==quoted[i].mid ||
+      p.time<quoted[i].time || quality(quoted[i],c) || quality(p,c))) throw new Error("Contributing book changed before submission");
   }
   async function sized(e:Entry,m:MarketAccount,ref:number,aligning:boolean,correction=false,total?:number) {
     const key = new PublicKey(e.m), budget = ch.account(e.m);
@@ -81,7 +88,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     return sizeTrade(m,ref,inv,limits,now(),aligning ? Math.max(0,room) : undefined);
   }
   async function trade(e: Entry, m: MarketAccount, price: Price, aligning: boolean, sum?: number,
-      groupRef?:()=>Promise<{price:Price;rawSum:number;sum?:number;market?:MarketAccount}>,correction=false) {
+      groupRef?:()=>Promise<{price:Price;rawRef:number;rawSum:number;oldest:number;recheck:()=>Promise<void>;sum?:number;market?:MarketAccount}>,correction=false) {
     const key=new PublicKey(e.m);
     const preview=await sized(e,m,price.mid,aligning,correction,sum);
     if (!preview.trade) { log("skip",{m:e.m,reason:preview.reason,ref:price.mid,pool:marketState(m).price}); return false; }
@@ -99,13 +106,14 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
         const before=group?.market ? group.sum! : sum-preview.trade!.pool+t.pool;
         why+=", group sum "+before.toFixed(4)+" -> "+(before-t.pool+t.quote.priceAfter).toFixed(4);
       } else if (e.g) why+=", group sum unavailable";
-      if (group) why+=", raw ref sum "+group.rawSum.toFixed(4)+", normalized sum 1.0000";
+      if (group) why+=", raw ref sum "+group.rawSum.toFixed(4)+", normalized sum 1.0000, normalized target "+latest.mid.toFixed(4);
       const ix=await client.ix.swap({signer,market:key,creatorAuthority:signer,direction:t.direction,
         amountIn:t.amountIn,minOutput:t.minOutput});
+      if (group) await group.recheck(); else await revalidate([e],[latest]);
       log("swap_quote",{m:e.m,direction:t.direction,amountIn:t.amountIn,minOutput:t.minOutput});
-      return {memo:action("trade",e.m,why,latest.mid,t.pool,t.quote.priceAfter),ixs:[...ch.atas(key,true),ix],
+      return {memo:action("trade",e.m,why,group?.rawRef ?? latest.mid,t.pool,t.quote.priceAfter),ixs:[...ch.atas(key,true),ix],
         cost:t.free ? 0 : t.amountIn,align:aligning ? t.amountIn : 0,
-        validUntil:Math.min(current.endTs.toNumber()*1000,latest.time+c.staleSecs*1000)};
+        validUntil:Math.min(current.endTs.toNumber()*1000,(group?.oldest ?? latest.time)+c.staleSecs*1000)};
     };
     await ch.send(action("trade",e.m,preview.reason,price.mid,preview.trade.pool,preview.trade.quote.priceAfter),[],{prepareSwap});
     return true;
@@ -203,7 +211,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     if (aligning) {
       let funded=0, needsFunding=false;
       for (const e of legs) await guard(e.m,async()=>{
-        await ch.ready(e.m);
+        await ch.ready(e.m,true);
         const deposited=(await ch.lp(new PublicKey(e.m)))?.collateralDeposited.toNumber();
         if (deposited===c.seed+c.openSeed) funded++; else needsFunding=true;
       });
@@ -224,27 +232,28 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     type Refs=Awaited<ReturnType<typeof references>>;
     const forLeg=(i:number,verify?: (latest:Refs)=>Promise<void>)=>async()=>{
       const latest=await references(); await verify?.(latest);
-      return {price:latest.targets[i],rawSum:latest.rawSum,sum:sum(),market:verify ? markets[i] : undefined};
+      return {price:latest.targets[i],rawRef:latest.raw[i].mid,rawSum:latest.rawSum,oldest:Math.min(...latest.raw.map(p=>p.time)),
+        recheck:()=>revalidate(legs,latest.raw),sum:sum(),market:verify ? markets[i] : undefined};
     };
     let initial:Refs|undefined;
     await guard(g,async()=>{initial=await references();});
     for (const [i,e] of legs.entries()) {
-      let m = markets[i], ref: number | null = null;
+      let m = markets[i], ref: number | null = null, target:number|undefined;
       if (!m) continue;
       const key = new PublicKey(e.m);
       await guard(e.m,async()=>{
         const p = await source(e);
         if (p.closed || m!.resolved || !initial) throw new Error("Group leg closed or reference unavailable");
         if (initial.raw.some(p=>Date.now()-p.time>c.staleSecs*500)) initial=await references();
-        let refs=initial; ref=refs.targets[i].mid;
+        let refs=initial; ref=refs.raw[i].mid; target=refs.targets[i].mid;
         while (!ch.stopping && (!aligning || !aligned(m!,refs.targets[i]))) {
           if (!await trade(e,m!,refs.targets[i],aligning,sum(),forLeg(i)) || c.dry) break;
           markets[i] = m = await pool(key);
           if (!aligning) break;
-          initial=refs=await references(); ref=refs.targets[i].mid;
+          initial=refs=await references(); ref=refs.raw[i].mid; target=refs.targets[i].mid;
         }
       });
-      await guard(e.m,async()=>maintain(e,await pool(key),ref));
+      await guard(e.m,async()=>maintain(e,await pool(key),ref,false,target));
     }
     const total=sum();
     if (ch.stopping || (!aligning && (total===undefined || Math.abs(total-1)*100<=c.band+0.5))) return;
@@ -294,13 +303,16 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
       if (deposited !== c.openSeed+c.seed) {
         if (deposited !== c.openSeed) throw new Error("Unexpected group LP deposit total");
         const p = marketState(markets[i]!).price;
-        const why="fund aligned group leg, raw ref sum "+refs.rawSum.toFixed(4)+", normalized sum 1.0000";
-        await ch.send(action("deposit",e.m,why,refs.targets[i].mid,p,p),
-          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,expectedDeposit:deposited+c.seed,beforeSubmit:async()=>{
+        await ch.send(action("deposit",e.m,"fund aligned group leg",refs.raw[i].mid,p,p),
+          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,expectedDeposit:deposited+c.seed,prepareDepositMemo:async()=>{
+            const snapshot=await ch.fundingSnapshot(legs.map(e=>new PublicKey(e.m)),market);
+            markets.splice(0,markets.length,...snapshot.markets);
             const latest=await references(refs.raw);
-            await refreshPools();
-            if (!fundingGate(latest.targets) || (await ch.lp(market))?.collateralDeposited.toNumber()!==deposited)
+            if (!fundingGate(latest.targets) || snapshot.lp?.collateralDeposited.toNumber()!==deposited)
               throw new Error("Group moved outside funding gate");
+            const price=marketState(snapshot.markets[i]).price;
+            const why="fund aligned group leg, raw ref sum "+latest.rawSum.toFixed(4)+", normalized sum 1.0000, normalized target "+latest.targets[i].mid.toFixed(4);
+            return action("deposit",e.m,why,latest.raw[i].mid,price,price);
           }});
       }
       funded++;
@@ -341,6 +353,7 @@ async function run() {
     log("started",{wallet:signer.toBase58(),dryRun:c.dry});
     while (!ch.stopping) {
       const start = Date.now();
+      try { await ch.claimFaucet(); } catch (error) { log("faucet_error",{reason:message(error)}); }
       for (const e of registry.entries) if (e.statusMemo) {
         try { await registry.flush(e.m); } catch (error) { log("status_pending",{m:e.m,reason:message(error)}); }
       }
@@ -349,6 +362,7 @@ async function run() {
       try { await refreshMirrors(ch,pm,registry); } catch (e) { log("mirror_skip",{reason:message(e)}); }
       pm.subscribe(live().map(e=>e.pm.token));
       await track(ch,pm,registry);
+      if (!ch.stopping) try { await topUp(ch,pm,registry); } catch (error) { log("topup_skip",{reason:message(error)}); }
       if (!ch.stopping) await sleep(Math.max(0,c.loopSecs*1000-(Date.now()-start)),undefined,{signal:signal.signal})
         .catch(e=>{ if (!signal.signal.aborted) throw e; });
     }

@@ -22,7 +22,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   const c = config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
   await writeFile(c.registry,"[]");
   await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[{eventSlug:"fixture",maxLegs:2}]}));
-  const authority = Keypair.generate(), ch = new Chain(c,authority), client = ch.client, pm = new Polymarket(c);
+  const authority = Keypair.generate(), ch = new Chain(c,authority,join(dir,"state.json")), client = ch.client, pm = new Polymarket(c);
   const r = new Registry(c.registry,false); await r.load();
   const end = Math.floor(Date.now()/1000)+86400;
   const gamma = ["a","b"].map((a,i)=>parseMarket({slug:a.repeat(85),question:"Who wins?",groupItemTitle:a.repeat(64),
@@ -30,10 +30,11 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     endDate:new Date(end*1000).toISOString(),closed:false,negRisk:true,outcomePrices:["0.5","0.5"]}));
   pm.market = async slug => gamma.find(m=>m.slug===slug)!;
   pm.event = async()=>({name:"Fixture",slug:"fixture",markets:[...gamma]});
-  let shift=0, rawScale=1.02;
+  let shift=0, rawScale=1.02, movedSibling=false, ageSibling=false;
+  const siblingTime=Date.now()-30000;
   pm.price = async token => {
-    const mid = rawScale*(token === gamma[0].token ? .7 : .3)+shift;
-    return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()};
+    const mid = rawScale*(token === gamma[0].token ? .7 : .3)+shift+(movedSibling && token===gamma[1].token ? .001:0);
+    return {mid,bid:mid-.01,ask:mid+.01,time:ageSibling && token===gamma[1].token?siblingTime:Date.now()};
   };
   let group: GroupMarketAccount | null = null;
   const markets = new Map<string,MarketAccount>(), deposits = new Map<string,number>();
@@ -45,6 +46,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     const value = deposits.get(k.toBase58());
     return value ? {collateralDeposited:bn(value),shares:bn(0)} as LpPositionAccount : null;
   };
+  ch.fundingSnapshot=async(keys,destination)=>({markets:keys.map(k=>markets.get(k.toBase58())!),lp:await ch.lp(destination)});
   ch.account = m => accounts.get(m)!;
   ch.balances = async()=>({yes:0,no:0,usdc:200e6});
   const setPrice = (m:MarketAccount, p:number) => {
@@ -61,16 +63,19 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   let interruptHeader=true, interruptSeed=true, changedBook=false, changedPool=false, resizedPool=false;
   ch.send = async (memo,ixs,opts={})=>{
     if (memo.k==="status") throw new Error("unexpected action in SDK fixture");
-    if (changedBook && opts.beforeSubmit) shift=.003;
+    if (changedBook && opts.prepareDepositMemo) shift=.003;
     const moved=memo.k==="deposit" ? r.entries.find(e=>e.m!==memo.m)?.m : memo.m;
     const accountBefore=moved ? markets.get(moved) : undefined;
     const previous=accountBefore && {...accountBefore};
-    if ((opts.prepareSwap || opts.beforeSubmit) && changedPool && accountBefore) setPrice(accountBefore,memo.k==="trade"?memo.ref!:.9);
+    if ((opts.prepareSwap || opts.prepareDepositMemo) && changedPool && accountBefore) setPrice(accountBefore,memo.k==="trade"?memo.ref!:.9);
     if (opts.prepareSwap && resizedPool && accountBefore) {setPrice(accountBefore,.58); shift=.008;}
     try {
       if (opts.prepareSwap) {
-        const swap=await opts.prepareSwap(); memo=swap.memo; ixs=swap.ixs; opts={...opts,...swap};
+        const swap=await opts.prepareSwap();
+        if(ageSibling) assert.equal(swap.validUntil,siblingTime+c.staleSecs*1000);
+        memo=swap.memo; ixs=swap.ixs; opts={...opts,...swap};
       }
+      if (opts.prepareDepositMemo) memo=await opts.prepareDepositMemo();
       await opts.beforeSubmit?.();
     } finally {
       shift=0; if (changedPool && previous && accountBefore) Object.assign(accountBefore,previous);
@@ -97,6 +102,10 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
       } as MarketAccount;
       setPrice(m,.5); markets.set(memo.m,m);
     } else if (memo.k==="deposit") {
+      if (memo.why.startsWith("fund aligned group leg")) {
+        const target=memo.m===r.entries[0].m?.7:.3;
+        assert.equal(memo.ref,Number((target*rawScale).toFixed(4)));assert.ok(memo.why.includes("normalized target "+target.toFixed(4)));
+      }
       deposits.set(memo.m,(deposits.get(memo.m) ?? 0) + opts.cost!);
       if (ixs.length === 2) {
         const e=r.entries.find(e=>e.m===memo.m)!;
@@ -105,7 +114,9 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     } else if (memo.k==="trade") {
       const add=resizedPool?.008:0, total=rawScale+2*add;
       assert.ok(memo.why.includes("raw ref sum "+total.toFixed(4)+", normalized sum 1.0000"));
-      assert.ok(Math.abs(memo.ref!-(rawScale*(memo.m===r.entries[0].m ? .7:.3)+add)/total)<=.00005);
+      const raw=rawScale*(memo.m===r.entries[0].m ? .7:.3)+add;
+      assert.ok(Math.abs(memo.ref!-raw)<=.00005);
+      assert.ok(memo.why.includes("normalized target "+(raw/total).toFixed(4)));
       setPrice(markets.get(memo.m)!,memo.after!);
     } else if (memo.k==="settle") {
       if (memo.why==="record final group winner") { group!.resolved=true; group!.winningLeg=0; }
@@ -156,7 +167,14 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   rawScale=1.15;
   const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
-  setPrice(markets.get(r.entries[0].m)!,.6); resizedPool=true; await track(ch,pm,r); resizedPool=false;
+  setPrice(markets.get(r.entries[0].m)!,.6);
+  const balancesBefore=ch.balances; let callsToBalance=0;
+  ch.balances=async k=>{
+    if(k.toBase58()===r.entries[0].m && ++callsToBalance===2) movedSibling=true;
+    return balancesBefore(k);
+  };
+  await track(ch,pm,r); assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
+  movedSibling=false; ch.balances=balancesBefore; ageSibling=true; resizedPool=true; await track(ch,pm,r); resizedPool=false; ageSibling=false;
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades+1);
   assert.equal(calls.filter(c=>c.k==="trade").at(-1)!.pool,.58);
   assert.notEqual(calls.filter(c=>c.k==="trade").at(-1)!.ref,.7);

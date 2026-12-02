@@ -80,6 +80,14 @@ test("rounded crossing floor backs off the price-limited input in a thin pool",(
     assert.ok(sign*(quoteSwap(m,t.direction,t.amountIn,clock+90).priceAfter-ref)<0);
   }
 });
+test("positive elapsed time reconstructs in-range reserves from price even for an off-curve starting pair",()=>{
+  const m=market(1), extra=fixed(5e6); m.reserveYes+=extra; m.reserveNo+=extra;
+  const before=marketState(m,clock), after=marketState(m,clock+1);
+  assert.ok(Math.abs(after.price-before.price)<1e-12);
+  const z=(after.y-after.x)/after.lEff;
+  assert.ok(Math.abs(after.y-after.lEff*(z*after.price+phi(z)))<1e-6);
+  assert.ok(before.y-after.y>4.9e6);
+});
 test("accrual clamps both extreme prices and rebuilds on-curve reserves; zero depth has no quote",()=>{
   for (const z of [-5,5]) {
     const m=market(z), before=marketState(m,clock), after=marketState(m,clock+60);
@@ -98,7 +106,7 @@ test("dust inventory falls through to an eligible paid buy",()=>{
 test("rescaling idle pools preserves price and sizes against the current depth",()=>{
   for (const z of [-2.05,2.05]) {
     const m = market(z), old = marketState(m,clock), current = marketState(m,clock+7500);
-    assert.equal(current.lEff,old.lEff/2); assert.equal(current.price,old.price);
+    assert.equal(current.lEff,old.lEff/2); assert.ok(Math.abs(current.price-old.price)<1e-12);
     const ref = z>0?.91:.09, t = sizeTrade(m,ref,inv,limits,clock+7500).trade!;
     assert.ok(Math.abs(Math.abs(t.quote.priceAfter-ref)-.005)<1e-6);
   }

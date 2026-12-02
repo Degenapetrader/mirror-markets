@@ -57,6 +57,15 @@ export function capitalPhi(z: number): number {
   return 0.5 * (1 + sign * erf);
 }
 
+export function inversePhi(price:number) {
+  let lo=-6, hi=6;
+  for (let i=0;i<52;i++) {
+    const z=(lo+hi)/2;
+    if (capitalPhi(z)<price) lo=z; else hi=z;
+  }
+  return (lo+hi)/2;
+}
+
 function findXFromY(yTarget: number, lEff: number): number {
   let lo = -6,
     hi = 6;
@@ -119,7 +128,7 @@ const nowSecs = () => Math.floor(Date.now() / 1000);
  * Stored reserves date from `lastAccrualTs`, and every swap accrues first
  * (L_eff = L_0·√(T−t) shrinks, and reserves with it). Pairing stored reserves
  * with today's L_eff over-promises swap output (+15–87% measured on devnet
- * markets idle ~27 h), so they are rescaled by L_eff(now) / L_eff(lastAccrual).
+ * markets idle ~27 h). Accrual rebuilds both reserves from the clamped price at the new depth.
  */
 export function marketState(m: MarketLike, now = nowSecs()): MarketState {
   const endTs = m.endTs.toNumber();
@@ -128,20 +137,14 @@ export function marketState(m: MarketLike, now = nowSecs()): MarketState {
   const lEff = lZero * Math.sqrt(secondsLeft);
   const lLast = lZero * Math.sqrt(Math.max(endTs - m.lastAccrualTs.toNumber(), 1));
   const scale = lLast > 0 ? lEff / lLast : 0;
-  let x = i80f48ToNumber(m.reserveYes) * scale;
-  let y = i80f48ToNumber(m.reserveNo) * scale;
+  const storedX=i80f48ToNumber(m.reserveYes), storedY=i80f48ToNumber(m.reserveNo);
+  let x = storedX * scale;
+  let y = storedY * scale;
   if (lEff > 0 && !m.resolved && now > m.lastAccrualTs.toNumber()) {
-    const raw = capitalPhi((y-x)/lEff);
+    const raw = capitalPhi((storedY-storedX)/lLast);
     const clamped = Math.max(0.0001,Math.min(0.9999,raw));
-    if (raw !== clamped) {
-      let lo=-6, hi=6;
-      for (let i=0;i<52;i++) {
-        const z=(lo+hi)/2;
-        if (capitalPhi(z)<clamped) lo=z; else hi=z;
-      }
-      const z=(lo+hi)/2;
-      y=lEff*(z*clamped+phi(z)); x=y-lEff*z;
-    }
+    const z=inversePhi(clamped);
+    y=lEff*(z*clamped+phi(z)); x=y-lEff*z;
   }
   const winner = m.winningSide === 1 ? "yes" : m.winningSide === 2 ? "no" : null;
   const price = winner ? (winner === "yes" ? 1 : 0) : lEff > 0 ? capitalPhi((y - x) / lEff) : 0.5;

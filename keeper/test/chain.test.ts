@@ -190,6 +190,31 @@ test("a failed submission-time book check sends nothing and releases the reserva
   await assert.rejects(ch.send(buy,ixs,{cost:100,beforeSubmit:async()=>{throw new Error("book too wide");}}),/book too wide/);
   assert.equal(submissions,0); assert.deepEqual(ch.account(buy.m),{exposure:0,alignedSpend:0});
 });
+test("opening status reconstructs keeper deposits before it can create accounting or permit new spend",async t=>{
+  const {ch,buy,c}=await setup(t), key=ch.client.marketPda(2), m=key.toBase58();
+  const status={v:1,k:"status",m,status:"opening",why:"mirror opening planned"} as const;
+  ch.lp=async()=>{throw new Error("429 reading LP");};
+  await assert.rejects(ch.send(status,[]),/reading LP/); assert.throws(()=>ch.account(m),/Missing/);
+  ch.lp=async()=>({collateralDeposited:{toNumber:()=>c.maxExposure-100}} as LpPositionAccount);
+  ch.rpc.sendRawTransaction=async()=>{assert.equal(ch.account(m).exposure,c.maxExposure-100); return "sig";};
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:50},value:[{slot:50,confirmationStatus:"confirmed",confirmations:1,err:null}]});
+  await ch.send(status,[]); await assert.rejects(ch.send({...buy,m},[],{cost:101}),/capital cap/);
+});
+test("funding reads every group market and the destination LP in one pinned RPC response",async t=>{
+  const {ch,m}=await setup(t), legs=[m,ch.client.marketPda(2)], dest=legs[1];
+  ch.confirmationSlot=(...markets)=>{assert.deepEqual(markets,legs.map(k=>k.toBase58()));return 72;};
+  let requests=0;
+  ch.rpc.getMultipleAccountsInfo=async(keys,options)=>{
+    requests++;assert.deepEqual(keys,[...legs,ch.client.lpPosition(dest,ch.signer)]);
+    assert.deepEqual(options,{minContextSlot:72,commitment:"confirmed"});
+    return keys.map((_,i)=>({owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([i])}));
+  };
+  t.mock.method(ch.client.program.coder.accounts,"decode",(name:string,data:Buffer)=>{
+    assert.equal(name,data[0]===2?"lpPosition":"market"); return {authority:ch.signer,collateralMint:ch.client.collateralMint,index:data[0]};
+  });
+  const snapshot=await ch.fundingSnapshot(legs,dest);
+  assert.equal(requests,1);assert.equal(snapshot.markets.length,2);assert.ok(snapshot.lp);
+});
 test("a status-only transaction is confirmed once and deduplicated across restart",async t=>{
   const {ch,buy,file,c,key}=await setup(t); let sends=0;
   const memo={v:1,k:"status",m:buy.m,status:"tracking",why:"seed confirmed"} as const;

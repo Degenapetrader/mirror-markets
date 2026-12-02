@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, type TransactionInstruction } from "@solana/web3.js";
+import { Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, type AccountInfo, type TransactionInstruction } from "@solana/web3.js";
 import type { MarketAccount, GroupMarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, unpackAccount } from "@solana/spl-token";
 import { createMemoInstruction } from "@solana/spl-memo";
@@ -33,7 +33,11 @@ async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
 type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number;
   expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
 interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status }
-type Journal = { wallet: string; program: string; accounts: Record<string,Account> };
+type Journal = { wallet: string; program: string; accounts: Record<string,Account>; faucet?:{lastClaim:number;nextClaim:number} };
+export function requestFaucet(wallet:string) {
+  return fetch("https://pm-amm-devnet.vercel.app/api/faucet",{method:"POST",redirect:"error",
+    headers:{"content-type":"application/json"},body:JSON.stringify({wallet}),signal:AbortSignal.timeout(20_000)});
+}
 export function buildTransaction(signer: PublicKey, ixs: TransactionInstruction[], memos: (Action|Mapping|StatusMemo)[]) {
   if (!memos.length) throw new Error("Missing transaction memo");
   const tx=new Transaction({feePayer:signer});
@@ -68,14 +72,30 @@ export class Chain {
       this.state = state;
     } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
   }
-  private save(m: string, update: (current: Account | undefined)=>Account) {
+  private update(change:(state:Journal)=>Journal) {
     const write = this.writes.then(async()=>{
-      const next = {...this.state, accounts:{...this.state.accounts,[m]:update(this.state.accounts[m])}};
+      const next = change(this.state);
       if (!this.c.dry) await atomicJson(this.file,next);
       this.state = next;
     });
     this.writes = write.catch(()=>{});
     return write;
+  }
+  private save(m: string, update: (current: Account | undefined)=>Account) {
+    return this.update(s=>({...s,accounts:{...s.accounts,[m]:update(s.accounts[m])}}));
+  }
+  private async recoverExposure(m:string) {
+    if (this.state.accounts[m]) return;
+    let lp;
+    try { lp=await this.lp(new PublicKey(m)); } catch (error) {
+      log("spending_blocked",{m,reason:"keeper LP accounting unavailable",error:message(error)});
+      throw error;
+    }
+    if (!lp) return;
+    const exposure=lp.collateralDeposited.toNumber();
+    if (!Number.isSafeInteger(exposure) || exposure<0) throw new Error("Invalid keeper LP deposit total");
+    await this.save(m,a=>a ?? {exposure,alignedSpend:0});
+    log("accounting_reconstructed",{m,exposure});
   }
   account(m: string): Account {
     const a = this.state.accounts[m];
@@ -95,7 +115,8 @@ export class Chain {
     });
   }
   // Reconcile before reading positions or making a new decision, including after a crash.
-  async ready(m: string) {
+  async ready(m: string, recoverExposure=false) {
+    if (recoverExposure) await this.recoverExposure(m);
     const p = this.state.accounts[m]?.pending;
     if (!p) return;
     const lookup = () => this.rpc.getSignatureStatuses([p.signature],{searchTransactionHistory:true});
@@ -131,9 +152,11 @@ export class Chain {
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options: {
     mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number;
+    prepareDepositMemo?:()=>Promise<Action>;
     prepareSwap?:()=>Promise<{memo:Action;ixs:TransactionInstruction[];cost:number;align:number;validUntil:number}>
   } = {}) {
     const m = memo.m;
+    if (memo.k==="status" && memo.status==="opening") await this.recoverExposure(m);
     let original = this.state.accounts[m];
     const a = original ? this.account(m) : {exposure:0, alignedSpend:0};
     if (memo.k==="status" && !a.pending && a.status===memo.status) return a.confirmedSlot;
@@ -146,6 +169,7 @@ export class Chain {
       const latest = this.c.dry ? undefined : await this.rpc.getLatestBlockhashAndContext("confirmed");
       const swap=await options.prepareSwap?.();
       if (swap) { memo=swap.memo; ixs=swap.ixs; }
+      if (options.prepareDepositMemo) memo=await options.prepareDepositMemo();
       const cost=swap?.cost ?? options.cost ?? 0, align=swap?.align ?? options.align ?? 0;
       const validUntil=swap?.validUntil ?? options.validUntil;
       if (!Number.isSafeInteger(cost) || !Number.isSafeInteger(align) || align < 0 ||
@@ -218,6 +242,9 @@ export class Chain {
   }
   private async pinned<T>(name:string,key:PublicKey,minContextSlot:number):Promise<T|null> {
     const info=await this.rpc.getAccountInfo(key,{commitment:"confirmed",minContextSlot});
+    return this.decode<T>(name,info);
+  }
+  private decode<T>(name:string,info:AccountInfo<Buffer>|null):T|null {
     if (!info) return null;
     if (!info.owner.equals(this.client.programId)) throw new Error("Unexpected pm-AMM account owner");
     return this.client.program.coder.accounts.decode<T>(name,info.data);
@@ -232,6 +259,18 @@ export class Chain {
     if (a && (!a.authority.equals(this.signer) || !a.collateralMint.equals(this.client.collateralMint)))
       throw new Error("Market authority or collateral mismatch");
     return a;
+  }
+  async fundingSnapshot(keys:PublicKey[],destination:PublicKey) {
+    const lpKey=this.client.lpPosition(destination,this.signer);
+    const infos=await this.rpc.getMultipleAccountsInfo([...keys,lpKey],{commitment:"confirmed",
+      minContextSlot:this.confirmationSlot(...keys.map(k=>k.toBase58()))});
+    const markets=keys.map((_,i)=>{
+      const m=this.decode<MarketAccount>("market",infos[i]);
+      if (!m || !m.authority.equals(this.signer) || !m.collateralMint.equals(this.client.collateralMint))
+        throw new Error("Missing or mismatched funding market");
+      return m;
+    });
+    return {markets,lp:this.decode<LpPositionAccount>("lpPosition",infos[keys.length])};
   }
   async group(key: PublicKey, minContextSlot=this.confirmationSlot(key.toBase58())) {
     const g = minContextSlot ? await this.pinned<GroupMarketAccount>("groupMarket",key,minContextSlot) : await this.client.fetchGroup(key);
@@ -250,6 +289,36 @@ export class Chain {
       return Number(a.amount);
     });
     return {yes,no,usdc};
+  }
+  async freeCash() {
+    const accounts=Object.values(this.state.accounts), mint=this.client.collateralMint;
+    const ata=getAssociatedTokenAddressSync(mint,this.signer);
+    const info=await this.rpc.getAccountInfo(ata,{commitment:"confirmed",
+      minContextSlot:Math.max(0,...accounts.map(a=>a.confirmedSlot ?? 0))});
+    if (!info) return 0;
+    const balance=unpackAccount(ata,info);
+    if (!balance.owner.equals(this.signer) || !balance.mint.equals(mint) || balance.amount>BigInt(Number.MAX_SAFE_INTEGER))
+      throw new Error("Unexpected keeper collateral account");
+    return Math.max(0,Number(balance.amount)-accounts.reduce((n,a)=>n+Math.max(0,a.pending?.cost ?? 0),0));
+  }
+  async claimFaucet() {
+    if (this.stopping || Date.now()<(this.state.faucet?.nextClaim ?? 0) || await this.freeCash()>=this.c.faucetBelow) return;
+    if (this.c.dry) {log("dry_run",{action:"claim devnet faucet"});return;}
+    const lastClaim=Date.now(), nextClaim=lastClaim+61*60_000;
+    // Reserve the attempt before POST so a crash or unknown response cannot trigger an extra claim.
+    let reserved=false;
+    await this.update(s=>{
+      if (lastClaim<(s.faucet?.nextClaim ?? 0)) return s;
+      reserved=true;return {...s,faucet:{lastClaim,nextClaim}};
+    });
+    if (!reserved) return;
+    const response=await requestFaucet(this.signer.toBase58());
+    const retry=response.headers.get("retry-after");
+    if (response.status===429 && retry) {
+      const at=/^\d+$/.test(retry) ? Date.now()+Number(retry)*1000 : Date.parse(retry);
+      if (Number.isFinite(at) && at>nextClaim) await this.update(s=>({...s,faucet:{lastClaim,nextClaim:at}}));
+    }
+    log("faucet_result",{status:response.status,result:await response.text(),nextClaim:this.state.faucet?.nextClaim});
   }
   atas(m: PublicKey, dao = false) {
     const pairs = [this.client.yesMint(m),this.client.noMint(m),this.client.collateralMint].map(mint => ({mint,owner:this.signer}));

@@ -1,6 +1,6 @@
 # Pricekeeper
 
-Pricekeeper mirrors Polymarket odds into Solana devnet pm-AMM pools. Its wallet creates and funds markets, trades the pools toward their references, recovers collateral, and settles final results. Polymarket access uses public Gamma and CLOB reads and a market-data WebSocket. The only external POST outside Solana RPC is the optional devnet faucet script.
+Pricekeeper mirrors Polymarket odds into Solana devnet pm-AMM pools. Its wallet creates and funds markets, trades the pools toward their references, recovers collateral, and settles final results. Polymarket access uses public Gamma and CLOB reads and a market-data WebSocket. The only external POST outside Solana RPC is the devnet faucet, used by the keeper and the funding script.
 
 ## Run on Windows
 
@@ -30,7 +30,7 @@ $env:DRY_RUN = 'false'
 npm.cmd start
 ```
 
-Use one live writer per wallet on one host. The keeper takes a local writer lock for that wallet. Keep its `.keeper-state.json` when restarting or moving it. This file accounts for committed mUSDC and pending transaction signatures. Preserve it together with the registry. Missing accounting blocks new spending on an existing mirror.
+Use one live writer per wallet on one host. The keeper takes a local writer lock for that wallet. Keep its `.keeper-state.json` when restarting or moving it. This file accounts for committed mUSDC and pending transaction signatures. Preserve it together with the registry. If the journal has no entry for an existing keeper LP position, its confirmed deposit total becomes the opening exposure before new spending.
 
 ## Choose markets
 
@@ -50,7 +50,10 @@ The defaults are recorded in [.env.example](.env.example). Paths for the mirrors
 | LOOP_SECS | Target interval between loop starts, 15 seconds. Each loop finishes before the next starts. |
 | USDC_TRADE_GAP_PTS, FREE_SWAP_GAP_PTS | Minimum gaps in probability points, 3.0 for paid buys and 0.75 for outcome swaps. |
 | TARGET_BAND_PTS | Stop 0.5 probability points short of the reference. |
-| MAX_TRADE_USDC, MAX_MARKET_EXPOSURE_USDC | Maximum per swap and net capital committed per market, 25 and 150 mUSDC. |
+| MAX_TRADE_USDC, MAX_MARKET_EXPOSURE_USDC | Maximum per swap and net capital committed per market, 25 and 1000 mUSDC. |
+| FAUCET_BELOW_USDC | Request devnet funds below 2000 free mUSDC. The journal records each attempt. The keeper waits at least 61 minutes and honors a longer HTTP 429 Retry-After. |
+| RESERVE_USDC | Keep 300 free mUSDC available for upcoming seeds when topping up pools. |
+| TARGET_LIQUIDITY_USDC, TOPUP_CHUNK_USDC | Target 600 mUSDC in keeper LP deposits per tracking pool, adding at most 200 mUSDC per deposit. |
 | SEED_LIQUIDITY_USDC | Initial standalone deposit or full follow-up group deposit, 100 mUSDC per pool. |
 | GROUP_OPEN_SEED_USDC, ALIGN_MAX_USDC | Equal-price opening deposit and cumulative opening buy budget, 5 and 40 mUSDC per leg. |
 | MAX_SPREAD, STALE_PRICE_SECS | Maximum YES ask minus bid in probability units, 0.06. Maximum upstream book age, 120 seconds. |
@@ -66,6 +69,7 @@ See the [keeper/web contract and devnet addresses](../PLAN.md).
 - During tracking, the keeper first tries a fee-free swap using the overpriced outcome in its wallet. A paid buy must clear the USDC gap threshold. Integer bisection finds the largest input whose quoted post-swap odds stay on the permitted side of the target. The minimum output enforces both the 99% quote floor and the output boundary at the reference price at the effective liquidity expected 90 seconds later. The keeper checks the pool and book again immediately before submission. Quotes describe the expected execution at the observed state. Other traders and elapsed time can change the actual fill.
 - Exposure counts seed deposits and gross USDC buy inputs, less confirmed pair redemptions and winnings, with a floor of zero. Inventory swaps commit no additional USDC and value each input token at its maximum payout for the per-trade cap. A pending send reserves its market until confirmation or a historical lookup covering a finalized slot past blockhash expiry. For a pruned deposit signature, the keeper checks the cumulative LP deposit before charging the market.
 - Group legs open at the program's equal seed odds. Alignment, funding and tracking target each leg’s reference divided by the sum of the raw references. While aligning, paid buys bypass the tracking threshold and respect the normal trade cap, the remaining cumulative alignment budget and the capital reserved for the follow-up deposit. Once every leg and the group sum are within `TARGET_BAND_PTS + 0.5` points of their respective reference values, the keeper deposits full liquidity at the existing odds. Confirmed LP deposit amounts prevent a repeat after interruption. The group then enters tracking. Group trade memos include the observed and expected sum of YES prices. Price quality and budgets can keep a group aligning across ticks.
+- Each loop can top up one tracking pool within `TARGET_BAND_PTS` of its reference and with more than six hours left. Current daily windows take priority, followed by binary markets and then groups. Group top-ups rotate through the least-funded legs and use normalized targets. Free cash excludes pending debits. Each top-up counts toward market exposure.
 - LP residual claims and matched-pair redemptions each require at least one mUSDC of value. After a residual claim, the keeper reads balances at or beyond the confirmation slot before redeeming settled outcomes.
 - An expired market needs a closed Gamma market and the exact strings `["1","0"]` or `["0","1"]`. UMA must report `resolved`. Missing UMA status and missing or malformed price data keep the market waiting. A resolved market with a valid ambiguous price pair enters manual status. A group needs exactly one YES winner among all final legs. The keeper records that leg on the group and cascades the result to each slot before claiming.
 - Every transaction carries an SPL Memo. Each registry status change emits a status memo for the affected market, including each leg of a group. Confirmation uses `confirmed`. A definite failed transaction can be attempted once more if a fresh blockhash is available. An uncertain submission is reconciled by signature before another decision. A market error appears in the JSON-lines log and the loop proceeds.

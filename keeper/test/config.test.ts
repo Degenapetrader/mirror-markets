@@ -5,6 +5,8 @@ import { config, externalKeyPath, root } from "../src/config.ts";
 import { Keypair, Connection } from "@solana/web3.js";
 import { Chain } from "../src/chain.ts";
 test("devnet defaults and mandatory RPC/mint checks",()=>{
+  const c=config({});
+  assert.deepEqual([c.faucetBelow,c.reserve,c.targetLiquidity,c.topupChunk,c.maxExposure],[2000e6,300e6,600e6,200e6,1000e6]);
   assert.equal(config({}).dry,false); assert.equal(config({DRY_RUN:"true"}).openSeed,5e6);
   assert.throws(()=>config({PROGRAM_ID:Keypair.generate().publicKey.toBase58()}),/PROGRAM_ID/);
   for (const key of ["SEED_LIQUIDITY_USDC","GROUP_OPEN_SEED_USDC"]) {

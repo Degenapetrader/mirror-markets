@@ -1,3 +1,4 @@
+import { capitalPhi, inversePhi, marketState } from "../../shared/quote.ts";
 import { createHash } from "node:crypto";
 import { PACKET_DATA_SIZE, PublicKey } from "@solana/web3.js";
 import { buildTransaction, Chain, log, message } from "./chain.ts";
@@ -36,7 +37,7 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     const {opening,status,statusMemo,...mapping} = e;
     if (!opening) throw new Error("Missing opening plan");
     const {end,group} = opening, key = new PublicKey(e.m);
-    await ch.ready(e.m);
+    await ch.ready(e.m,true);
     const existing = await ch.market(key);
     const marketId = id(authority.toBase58(),e.g ?? "",e.pm.cond);
     if (!client.marketPda(marketId).equals(key) || (existing && (existing.endTs.toNumber() !== end ||
@@ -73,19 +74,27 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       const p=await pm.market(e.pm.slug);
       if (p.cond!==e.pm.cond || p.token!==e.pm.token) throw new Error("Gamma identity differs from opening plan");
       settlement=p.closed || end<=Math.floor(Date.now()/1000);
-      if (!settlement && existing && !group) {
-        ref=(await pm.usable(e.pm.token)).mid;
-        if (Math.abs(ref-price)*100 > ch.c.band+0.5+1e-12)
-          throw new Error("Resumed seed deferred: reference outside bootstrap band");
-      }
       if (!settlement) ixs.push(await client.ix.depositLiquidity({signer:authority,market:key,amount}));
     }
     if (group && !slot?.equals(key)) ixs.push(await client.ix.attachLegToGroup({authority,market:key,
       group:new PublicKey(e.g!),legIndex:group.index}));
     const cost=deposited || settlement ? 0 : amount;
+    async function seedMemo() {
+      const m=await ch.market(key), observed=(await pm.usable(e.pm.token)).mid;
+      const at=Math.floor(Date.now()/1000);
+      if ((!m && !ch.c.dry) || m?.resolved || end<=at) throw new Error("Standalone seed market unavailable");
+      const boot=(m?.initialPriceBps || bps || 5000)/10000;
+      // Bootstrap sets reserves using today's depth but leaves lastAccrualTs at its stored value.
+      const projected=m && !m.lZero.isZero() ? marketState(m,at).price : m
+        ? capitalPhi(inversePhi(boot)*Math.sqrt((end-at)/(end-m.lastAccrualTs.toNumber()))) : boot;
+      if (!Number.isFinite(projected) || Math.abs(observed-projected)*100>ch.c.band+0.5+1e-12)
+        throw new Error("Standalone seed deferred: reference outside projected pool band");
+      return action("deposit",e.m,"seed mirror",observed,projected,projected);
+    }
+    const standalone=cost && !group ? {prepareDepositMemo:seedMemo,beforeSubmit:async()=>{await seedMemo();}} : {};
     if (ixs.length) await ch.send(action(settlement?"create":"deposit",e.m,settlement ? "attach expired leg (no deposit)" :
       group ? "seed and attach group leg" : "seed mirror",settlement?opening.ref:ref,price,price),ixs,
-      {cost,expectedDeposit:cost ? deposited+cost : undefined,validUntil:cost ? end*1000 : undefined});
+      {...standalone,cost,expectedDeposit:cost ? deposited+cost : undefined,validUntil:cost ? end*1000 : undefined});
     if (!ch.c.dry) await registry.status([e.m],settlement || !group ? "tracking" : "aligning",
       settlement ? "opening ended; awaiting settlement" : "opening seed confirmed");
   }

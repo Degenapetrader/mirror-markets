@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { capitalPhi, inversePhi, phi } from "../../shared/quote.ts";
+import { createRequire } from "node:module";
 import { track } from "../src/main.ts";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { SendTransactionError, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import type { MarketAccount, GroupMarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { config, root } from "../src/config.ts";
 import { Chain } from "../src/chain.ts";
@@ -17,20 +19,21 @@ test("registry intent recovers a standalone create and seed when a live midpoint
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
   await writeFile(c.mirrors,JSON.stringify({binary:[{slug:"fixture"}],daily:[],group:[]}));
-  const ch=new Chain(c,Keypair.generate()), pm=new Polymarket(c), r=new Registry(c.registry,false);
+  const ch=new Chain(c,Keypair.generate(),join(dir,"state.json")), pm=new Polymarket(c), r=new Registry(c.registry,false);
   let end=Math.floor(Date.now()/1000)+3600;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"condition",closed:false,
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
   pm.price=async()=>({time:Date.now(),bid:.49,ask:.51,mid:.5});
   let created=false, deposited=0, creates=0, seeds=0;
-  ch.market=async()=>created?{endTs:{toNumber:()=>end},group:PublicKey.default,initialPriceBps:5000} as MarketAccount:null;
+  ch.market=async()=>created?{endTs:{toNumber:()=>end},group:PublicKey.default,initialPriceBps:5000,
+    lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount:null;
   ch.account=()=>({exposure:deposited,alignedSpend:0});
   ch.client.fetchLpPosition=async()=>deposited?{collateralDeposited:{toNumber:()=>deposited}} as LpPositionAccount:null;
   ch.send=async (memo,_,opts)=>{
     const disk=new Registry(c.registry,false); await disk.load();
     assert.equal(disk.entries[0].m,memo.m); assert.equal(disk.entries[0].status,"opening");
     if (memo.k==="create") { created=true; creates++; throw new Error("crash after create"); }
-    if (memo.k==="deposit") { assert.equal(memo.ref,.509); deposited=opts!.cost!; seeds++; throw new Error("crash after seed"); }
+    if (memo.k==="deposit") { memo=await opts!.prepareDepositMemo!(); await opts!.beforeSubmit!(); assert.equal(memo.ref,.509); deposited=opts!.cost!; seeds++; throw new Error("crash after seed"); }
     assert.fail("unexpected action");
   };
   await refreshMirrors(ch,pm,r); assert.equal(creates,1); assert.equal(deposited,0);
@@ -55,12 +58,49 @@ test("registry intent recovers a standalone create and seed when a live midpoint
     assert.equal(r.entries[0].status,"tracking");assert.equal(seeds,1);assert.equal(deposited,0);
   }
 });
+test("first seed and preflight retry check the projected empty or already bootstrapped pool",async t=>{
+  const dir=await mkdtemp(join(root,"keeper","test-seed-")); t.after(()=>rm(dir,{recursive:true,force:true}));
+  const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
+  await writeFile(c.mirrors,JSON.stringify({daily:[],binary:[{slug:"fixture"}],group:[]}));
+  const ch=new Chain(c,Keypair.generate(),join(dir,"journal.json")), pm=new Polymarket(c), r=new Registry(c.registry,false);
+  const {bn}:typeof import("@pm-amm/sdk")=createRequire(import.meta.url)("@pm-amm/sdk");
+  const at=Math.floor(Date.now()/1000), end=at+3600;
+  t.mock.method(Date,"now",()=>at*1000);
+  let created=false, publicSeed=false, keeperSeed=false, mid=.75, tries=0, hash=0;
+  pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"a",closed:false,
+    endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
+  pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now()});
+  const z=inversePhi(.85), depth=60, fixed=(n:number)=>bn(BigInt(Math.round(n*2**48)));
+  ch.market=async()=>created?{endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
+    group:PublicKey.default,lZero:fixed(publicSeed?1:0),reserveNo:fixed(depth*(z*.85+phi(z))),
+    reserveYes:fixed(depth*(z*.85+phi(z)-z)),winningSide:0,resolved:false} as MarketAccount:null;
+  ch.lp=async()=>keeperSeed ? {collateralDeposited:bn(c.seed)} as LpPositionAccount:null;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:4},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
+  ch.rpc.sendRawTransaction=async bytes=>{
+    const memo=JSON.parse(Transaction.from(bytes).instructions.at(-1)!.data.toString());
+    if (memo.k==="create") created=true;
+    else {
+      tries++;
+      if (!publicSeed) {
+        assert.equal(memo.pool,Number(mid.toFixed(4))); publicSeed=true;
+        throw new SendTransactionError({action:"simulate",signature:"",transactionMessage:"fixture",logs:["Program failed"]});
+      }
+      assert.equal(memo.ref,.85);assert.equal(memo.pool,.85);keeperSeed=true;
+    }
+    return "sig";
+  };
+  await refreshMirrors(ch,pm,r); assert.ok(created);assert.equal(tries,0);assert.equal(r.entries[0].status,"opening");
+  mid=capitalPhi(inversePhi(.75)*Math.sqrt(3600/14400));
+  await refreshMirrors(ch,pm,r);assert.equal(tries,1);assert.equal(keeperSeed,false);
+  mid=.85;await refreshMirrors(ch,pm,r);assert.equal(tries,2);assert.equal(r.entries[0].status,"tracking");
+});
 test("expired group attaches created slots without a deposit and settles only a complete header",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-expired-"));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
   await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[]}));
-  const ch=new Chain(c,Keypair.generate()),pm=new Polymarket(c);
+  const ch=new Chain(c,Keypair.generate(),join(dir,"state.json")),pm=new Polymarket(c);
   const end=Math.floor(Date.now()/1000)-10, ts={toNumber:()=>end}, signer=ch.signer.toBase58();
   const id=(...parts:string[])=>createHash("sha256").update(JSON.stringify(parts)).digest().readBigUInt64LE();
   const g=ch.client.groupPda(id(signer,"group","fixture")).toBase58();

@@ -20,6 +20,7 @@ test("fatal process events log JSON and exit nonzero",t=>{
 const {bn}:typeof import("@pm-amm/sdk") = createRequire(import.meta.url)("@pm-amm/sdk");
 test("closed ambiguous binary goes manual, exact final binary settles, claims residuals then winnings",async()=>{
   const c = config({}), ch = new Chain(c,Keypair.generate()), pm = new Polymarket(c);
+  ch.ready=async()=>{};
   const r = new Registry("",true);
   const end = Math.floor(Date.now()/1000)-1;
   const sources = ["ambiguous","exact"].map((slug,i)=>parseMarket({slug,question:slug,outcomes:["Yes","No"],

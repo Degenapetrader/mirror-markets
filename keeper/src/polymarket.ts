@@ -28,15 +28,15 @@ export function parseMarket(raw: unknown) {
   try { prices=list(m.outcomePrices ?? []); } catch { prices=[]; }
   return { slug: str(m.slug), question: str(m.question), cond: str(m.conditionId), end,
     outcomes, tokens, yes, token: tokens[yes], closed: m.closed, prices,
-    uma: m.umaResolutionStatus, closedTime: typeof m.closedTime === "string" ? Date.parse(m.closedTime) : NaN,
+    uma: m.umaResolutionStatus,
     negRisk: m.negRisk === true,
     events: list(m.events ?? []).map(e => str(object(e).slug)),
     label: typeof m.groupItemTitle === "string" && m.groupItemTitle ? m.groupItemTitle : str(m.question) };
 }
 export type PMMarket = ReturnType<typeof parseMarket>;
-export function resolution(m: PMMarket, at = Date.now()) {
-  if (!m.closed || (m.uma === undefined ? !(at-m.closedTime >= 2*60*60*1000) : m.uma !== "resolved")) return null;
-  if (m.prices.length !== 2) return "manual";
+export function resolution(m: PMMarket) {
+  if (!m.closed || m.uma !== "resolved" || m.prices.length !== 2 ||
+      !m.prices.every(p=>typeof p==="string" && /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(p))) return null;
   const [a,b] = m.prices;
   if (!((a === "1" && b === "0") || (a === "0" && b === "1"))) return "manual";
   return m.prices[m.yes] === "1" ? "yes" : "no";
@@ -111,6 +111,17 @@ export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: 
   }
 }
 
+export function heartbeat(ws: WebSocket) {
+  let missing = 1;
+  ws.send("PING");
+  ws.on("message",data=>{if (data.toString()==="PONG") missing=0;});
+  return setInterval(()=>{
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (missing >= 2) { ws.terminate(); return; }
+    missing++; ws.send("PING");
+  },5000);
+}
+
 export class Polymarket {
   private c: Config;
   private socket?: WebSocket;
@@ -142,7 +153,7 @@ export class Polymarket {
     this.socket = ws;
     ws.on("open", () => {
       ws.send(JSON.stringify({type:"market", assets_ids:[...this.tokens]}));
-      this.ping = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send("PING"); }, 5000);
+      this.ping = heartbeat(ws);
     });
     ws.on("message", data => {
       if (data.toString() === "PONG") return;

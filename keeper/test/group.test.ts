@@ -29,9 +29,9 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     endDate:new Date(end*1000).toISOString(),closed:false,negRisk:true,outcomePrices:["0.5","0.5"]}));
   pm.market = async slug => gamma.find(m=>m.slug===slug)!;
   pm.event = async()=>({name:"Fixture",slug:"fixture",markets:[...gamma]});
-  let shift=0;
+  let shift=0, rawScale=1.02;
   pm.price = async token => {
-    const mid = (token === gamma[0].token ? .7 : .3)+shift;
+    const mid = rawScale*(token === gamma[0].token ? .7 : .3)+shift;
     return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()};
   };
   let group: GroupMarketAccount | null = null;
@@ -57,10 +57,17 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     m.reserveNo = fixed(l*(z*capitalPhi(z)+phi(z))); m.reserveYes = fixed(l*(z*capitalPhi(z)+phi(z)-z));
     m.lZero = fixed(l/Math.sqrt(end-m.lastAccrualTs.toNumber()));
   };
-  let interruptHeader=true, interruptSeed=true, changedBook=false;
+  let interruptHeader=true, interruptSeed=true, changedBook=false, changedPool=false;
   ch.send = async (memo,ixs,opts={})=>{
+    if (memo.k==="status") throw new Error("unexpected action in SDK fixture");
     if (changedBook && opts.beforeSubmit) shift=.003;
-    try { await opts.beforeSubmit?.(); } finally { shift=0; }
+    const moved=memo.k==="deposit" ? r.entries.find(e=>e.m!==memo.m)?.m : memo.m;
+    const accountBefore=moved ? markets.get(moved) : undefined;
+    const previous=accountBefore && {...accountBefore};
+    if (opts.beforeSubmit && changedPool && accountBefore) setPrice(accountBefore,memo.k==="trade"?memo.ref!:.9);
+    try { await opts.beforeSubmit?.(); } finally {
+      shift=0; if (changedPool && previous && accountBefore) Object.assign(accountBefore,previous);
+    }
     if (memo.why==="open group at equal odds" && interruptHeader) throw new Error("429 before header");
     if (memo.why==="seed and attach group leg" && memo.m===r.entries[1].m && interruptSeed)
       throw new Error("429 during opening");
@@ -89,7 +96,8 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
         group!.legs[e.opening!.group!.index]=new PublicKey(memo.m); markets.get(memo.m)!.group=new PublicKey(e.g!);
       }
     } else if (memo.k==="trade") {
-      assert.match(memo.why,/align group leg to Polymarket at open, group sum/);
+      assert.ok(memo.why.includes("raw ref sum "+rawScale.toFixed(4)+", normalized sum 1.0000"));
+      assert.ok(Math.abs(memo.ref!-(memo.m===r.entries[0].m ? .7:.3))<1e-8);
       setPrice(markets.get(memo.m)!,memo.after!);
     } else if (memo.k==="settle") {
       if (memo.why==="record final group winner") { group!.resolved=true; group!.winningLeg=0; }
@@ -117,7 +125,8 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   c.alignMax = 40e6;
   changedBook=true; await track(ch,pm,r);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100));
-  changedBook=false;
+  changedBook=false; changedPool=true; await track(ch,pm,r);
+  assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100)); changedPool=false;
   const fetchMarket=client.fetchMarket; let failFirst=true;
   client.fetchMarket=async k=>{
     if (k.toBase58()===r.entries[0].m && failFirst) {failFirst=false; throw new Error("429 first leg");}
@@ -126,14 +135,23 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   await track(ch,pm,r); assert.equal(ch.account(r.entries[0].m).alignedSpend,100);
   assert.ok(ch.account(r.entries[1].m).alignedSpend>100);
   client.fetchMarket=fetchMarket;
-  for(const [i,e] of r.entries.entries()) setPrice(markets.get(e.m)!,[.707,.307][i]);
+  for(const [i,e] of r.entries.entries()) setPrice(markets.get(e.m)!,[.709,.306][i]);
+  const beforeCorrection=calls.filter(c=>c.k==="trade").length;
   await track(ch,pm,r); assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
+  assert.equal(calls.filter(c=>c.k==="trade").length,beforeCorrection+1);
+  assert.equal(calls.filter(c=>c.k==="trade").at(-1)!.m,r.entries[0].m);
   for(const [i,e] of r.entries.entries()) setPrice(markets.get(e.m)!,[.7,.3][i]);
   changedBook=true; await track(ch,pm,r); assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
-  changedBook=false; await track(ch,pm,r);
+  changedBook=false; changedPool=true; await track(ch,pm,r); assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
+  changedPool=false; await track(ch,pm,r);
   assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]);
   assert.deepEqual([...deposits.values()],[c.seed+c.openSeed,c.seed+c.openSeed]);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend<=c.alignMax && ch.account(e.m).exposure<=c.maxExposure));
+  rawScale=1.15;
+  const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
+  assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
+  setPrice(markets.get(r.entries[0].m)!,.6); await track(ch,pm,r);
+  assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades+1);
   const header = await ch.group(new PublicKey(r.entries[0].g!));
   header!.endTs = bn(Math.floor(Date.now()/1000)-1);
   for(const [i,m] of gamma.entries()){ m.closed=true; m.prices=i?["0","1"]:["1","0"]; m.uma="disputed"; }

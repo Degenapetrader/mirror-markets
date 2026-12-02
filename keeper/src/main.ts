@@ -42,7 +42,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
   }
   async function maintain(e: Entry, m: MarketAccount, ref: number | null) {
     const key = new PublicKey(e.m), state = marketState(m), pool = state.price;
-    const lp = await client.fetchLpPosition(key,signer);
+    const lp = await ch.lp(key);
     let claimSlot;
     if (lp && !lp.shares.isZero()) {
       const r = residuals(m,lp,now());
@@ -54,7 +54,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     if (m.resolved) {
       if (b.yes || b.no) await ch.send(action("claim",e.m,"redeem settled outcomes",ref,pool,null),
         [...ch.atas(key),await client.ix.claimWinnings({signer,market:key})],{cost:-(m.winningSide===1 ? b.yes : b.no)});
-      if (!c.dry) await registry.status([e.m],"settled");
+      if (!c.dry) await registry.status([e.m],"settled","settlement and claims confirmed");
     } else if (Math.min(b.yes,b.no) >= 1e6) {
       const amount = Math.min(b.yes,b.no);
       await ch.send(action("redeem",e.m,"redeem matched YES and NO",ref,pool,pool),
@@ -66,17 +66,23 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     if (Math.abs(latest.mid-quoted.mid) > .0025+Number.EPSILON) throw new Error("Reference moved before submission");
     return latest;
   }
-  async function trade(e: Entry, m: MarketAccount, price: Price, aligning: boolean, sum?: number) {
+  async function sized(e:Entry,m:MarketAccount,ref:number,aligning:boolean,correction=false,cap=c.maxTrade) {
     const key = new PublicKey(e.m), budget = ch.account(e.m);
     const inv = {...await ch.balances(key), exposure:budget.exposure};
-    const deposited = aligning ? (await client.fetchLpPosition(key,signer))?.collateralDeposited.toNumber() : 0;
+    const deposited = aligning ? (await ch.lp(key))?.collateralDeposited.toNumber() : 0;
     const reserve = deposited === c.openSeed+c.seed ? 0 : c.seed;
     const room = Math.min(c.alignMax-budget.alignedSpend, c.maxExposure-inv.exposure-reserve);
-    const {trade:t,reason} = sizeTrade(m,price.mid,inv,c,now(),aligning ? Math.max(0,room) : undefined);
+    return sizeTrade(m,ref,inv,{...c,band:correction?0:c.band,maxTrade:cap},now(),aligning ? Math.max(0,room) : undefined);
+  }
+  async function trade(e: Entry, m: MarketAccount, price: Price, aligning: boolean, sum?: number,
+      groupRef?:{rawSum:number; refresh:()=>Promise<Price>},correction=false) {
+    const key=new PublicKey(e.m);
+    const {trade:t,reason}=await sized(e,m,price.mid,aligning,correction);
     if (!t) { log("skip",{m:e.m,reason,ref:price.mid,pool:marketState(m).price}); return false; }
     let why = aligning ? "align group leg to Polymarket at open" : reason;
     if (sum !== undefined) why += ", group sum " + sum.toFixed(4) + " -> " + (sum-t.pool+t.quote.priceAfter).toFixed(4);
     else if (e.g) why += ", group sum unavailable";
+    if (groupRef) why += ", raw ref sum "+groupRef.rawSum.toFixed(4)+", normalized sum 1.0000";
     const ix = await client.ix.swap({signer,market:key,creatorAuthority:signer,direction:t.direction,
       amountIn:t.amountIn,minOutput:t.minOutput});
     const rejection = quality(price,c);
@@ -85,12 +91,20 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     await ch.send(action("trade",e.m,why,price.mid,t.pool,t.quote.priceAfter),
       [...ch.atas(key,true),ix],{cost:t.free ? 0 : t.amountIn,align:aligning ? t.amountIn : 0,
         validUntil:Math.min(m.endTs.toNumber()*1000,price.time+c.staleSecs*1000),
-        beforeSubmit:async()=>{await fresh(e,price);} });
+        beforeSubmit:async()=>{
+          const latest=groupRef ? await groupRef.refresh() : await fresh(e,price);
+          if (Math.abs(latest.mid-price.mid)>.0025+Number.EPSILON) throw new Error("Normalized reference moved");
+          const current=await ch.market(key);
+          if (!current) throw new Error("Market missing before swap");
+          const check=(await sized(e,current,latest.mid,aligning,correction,t.amountIn)).trade;
+          if (!check || check.direction!==t.direction || check.amountIn!==t.amountIn || check.minOutput>t.minOutput)
+            throw new Error("Fresh pool requires a new swap decision");
+        } });
     return true;
   }
   async function manual(entries: Entry[], why: string) {
     log("manual",{markets:entries.map(e=>e.m),why});
-    await registry.status(entries.map(e=>e.m),"manual");
+    await registry.status(entries.map(e=>e.m),"manual",why);
   }
   async function binary(e: Entry) {
     const key = new PublicKey(e.m), m = await pool(key), s = marketState(m);
@@ -123,11 +137,18 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     try { await f(); } catch (error) { log("skip",{m,reason:message(error)}); }
   }
   async function group(g: string, entries: Entry[]) {
-    if (entries.some(e=>e.status==="opening")) return;
+    const stillOpening=entries.some(e=>e.status==="opening");
     const key = new PublicKey(g);
     await ch.ready(g);
-    const group = await ch.group(key);
+    const group = await ch.group(key,ch.confirmationSlot(g,...entries.map(e=>e.m)));
     if (!group || entries.length !== group.legCount) throw new Error("Group creation incomplete");
+    const slots=group.legs.slice(0,group.legCount);
+    if (stillOpening && group.endTs.toNumber()>now()) return;
+    if (slots.some(k=>k.equals(PublicKey.default))) {
+      if (!stillOpening && group.endTs.toNumber()<=now() && entries.some(e=>e.status==="manual"))
+        await manual(entries,"expired group cannot resolve with a never-created slot");
+      return;
+    }
     const legs = group.legs.slice(0,group.legCount).map(k => {
       const e = entries.find(r=>r.m===k.toBase58());
       if (!e) throw new Error("Unmapped group slot");
@@ -166,65 +187,105 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
     const sum = () => markets.every(m=>m!==undefined) ? markets.reduce((s,m)=>s+marketState(m!).price,0) : undefined;
     const aligning = legs.some(e=>e.status==="aligning");
     const aligned = (a: MarketAccount, p: Price) => Math.abs(marketState(a).price-p.mid)*100 <= c.band+0.5;
+    async function references(previous?:Price[]) {
+      const raw=await Promise.all(legs.map((e,i)=>previous ? fresh(e,previous[i]) : pm.usable(e.pm.token)));
+      const rawSum=raw.reduce((acc,p)=>acc+p.mid,0);
+      if (!(rawSum>0) || raw.some(p=>quality(p,c))) throw new Error("Group reference unavailable");
+      return {raw,rawSum,targets:raw.map(p=>({...p,mid:p.mid/rawSum}))};
+    }
+    type Refs=Awaited<ReturnType<typeof references>>;
+    const forLeg=(refs:Refs,i:number,verify?: (latest:Refs)=>Promise<void>)=>({rawSum:refs.rawSum,refresh:async()=>{
+      const latest=await references(refs.raw); await verify?.(latest); return latest.targets[i];
+    }});
+    let initial:Refs|undefined;
+    await guard(g,async()=>{initial=await references();});
     for (const [i,e] of legs.entries()) {
       let m = markets[i], ref: number | null = null;
       if (!m) continue;
       const key = new PublicKey(e.m);
       await guard(e.m,async()=>{
         const p = await source(e);
-        if (p.closed || m!.resolved) throw new Error("Group leg closed");
-        let price = await pm.usable(p.token); ref=price.mid;
-        while (!ch.stopping && (!aligning || !aligned(m!,price))) {
-          if (!await trade(e,m!,price,aligning,sum()) || c.dry) break;
+        if (p.closed || m!.resolved || !initial) throw new Error("Group leg closed or reference unavailable");
+        let refs=initial; ref=refs.targets[i].mid;
+        while (!ch.stopping && (!aligning || !aligned(m!,refs.targets[i]))) {
+          if (!await trade(e,m!,refs.targets[i],aligning,sum(),forLeg(refs,i)) || c.dry) break;
           markets[i] = m = await pool(key);
           if (!aligning) break;
-          price = await pm.usable(p.token); ref=price.mid;
+          refs=await references(); ref=refs.targets[i].mid;
         }
       });
       await guard(e.m,async()=>maintain(e,await pool(key),ref));
     }
     if (!aligning || ch.stopping) return;
-    const quotes: Price[] = [];
-    for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
-      const p = await source(e);
-      if (p.closed) throw new Error("Group leg closed");
-      markets[i] = await pool(new PublicKey(e.m));
-      quotes[i] = await pm.usable(p.token);
-    });
-    function fundingGate(prices: Price[]) {
-      const total = sum();
-      return total !== undefined && legs.every((_,i)=>prices[i] && !quality(prices[i],c) && aligned(markets[i]!,prices[i]) &&
-          !markets[i]!.resolved && !marketState(markets[i]!).expired) &&
-        Math.abs(total-prices.reduce((s,p)=>s+p.mid,0))*100 <= c.band+0.5;
+    const refs=await references();
+    for (const [i,e] of legs.entries()) {
+      markets[i]=undefined;
+      await guard(e.m,async()=>{
+        if ((await source(e)).closed) throw new Error("Group leg closed");
+        markets[i]=await pool(new PublicKey(e.m));
+      });
     }
-    if (!fundingGate(quotes)) { log("aligning",{g,reason:"individual or aggregate gap outside funding band"}); return; }
+    const individual=(prices:Price[])=>legs.every((_,i)=>markets[i] && !quality(prices[i],c) &&
+      aligned(markets[i]!,prices[i]) && !markets[i]!.resolved && !marketState(markets[i]!).expired);
+    function fundingGate(prices: Price[]) {
+      const total=sum();
+      return total!==undefined && individual(prices) && Math.abs(total-1)*100<=c.band+0.5;
+    }
+    async function refreshPools() {
+      for (const [j,leg] of legs.entries()) markets[j]=(await ch.market(new PublicKey(leg.m))) ?? undefined;
+    }
+    async function bestCorrection(prices:Price[]) {
+      const total=sum();
+      if (total===undefined || !individual(prices) || fundingGate(prices)) return -1;
+      let best=-1, improvement=0;
+      for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
+        const t=(await sized(e,markets[i]!,prices[i].mid,true,true)).trade;
+        if (!t) return;
+        const gain=Math.abs(total-1)-Math.abs(total-1+t.quote.priceAfter-t.pool);
+        if (gain>improvement) {best=i; improvement=gain;}
+      });
+      return best;
+    }
+    if (!fundingGate(refs.targets)) {
+      const best=await bestCorrection(refs.targets);
+      if (best>=0) await trade(legs[best],markets[best]!,refs.targets[best],true,sum(),forLeg(refs,best,async latest=>{
+        await refreshPools();
+        if (await bestCorrection(latest.targets)!==best) throw new Error("Group correction changed before submission");
+      }),true);
+      log("aligning",{g,reason:"individual or aggregate gap outside funding band"}); return;
+    }
     let funded = 0;
     for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
-      const market = new PublicKey(e.m), lp = await client.fetchLpPosition(market,signer);
+      const market = new PublicKey(e.m), lp = await ch.lp(market);
       if (!lp) throw new Error("Missing opening seed");
       const deposited = lp.collateralDeposited.toNumber();
       if (deposited !== c.openSeed+c.seed) {
         if (deposited !== c.openSeed) throw new Error("Unexpected group LP deposit total");
         const p = marketState(markets[i]!).price;
-        await ch.send(action("deposit",e.m,"fund aligned group leg",quotes[i].mid,p,p),
-          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,beforeSubmit:async()=>{
-            const latest = await Promise.all(legs.map((leg,j)=>fresh(leg,quotes[j])));
-            if (!fundingGate(latest)) throw new Error("Group moved outside funding band");
+        const why="fund aligned group leg, raw ref sum "+refs.rawSum.toFixed(4)+", normalized sum 1.0000";
+        await ch.send(action("deposit",e.m,why,refs.targets[i].mid,p,p),
+          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,expectedDeposit:deposited+c.seed,beforeSubmit:async()=>{
+            const latest=await references(refs.raw);
+            await refreshPools();
+            if (!fundingGate(latest.targets) || (await ch.lp(market))?.collateralDeposited.toNumber()!==deposited)
+              throw new Error("Group moved outside funding gate");
           }});
       }
       funded++;
     });
-    if (!c.dry && funded===legs.length) await registry.status(legs.map(e=>e.m),"tracking");
+    if (!c.dry && funded===legs.length) await registry.status(legs.map(e=>e.m),"tracking","aligned group liquidity confirmed");
   }
   const live = registry.entries.filter(e=>e.status==="tracking" || e.status==="aligning");
   for (const e of live.filter(e=>!e.g)) await guard(e.m,()=>binary(e));
-  for (const g of new Set(live.map(e=>e.g).filter((g):g is string => !!g)))
+  const expiredOpenings=registry.entries.filter(e=>e.status==="opening" && e.opening && e.opening.end<=now());
+  for (const g of new Set([...live,...expiredOpenings].map(e=>e.g).filter((g):g is string => !!g)))
     await guard(g,()=>group(g,registry.entries.filter(e=>e.g===g)));
 }
 
 async function run() {
   const c = config(), ch = new Chain(c,await loadWallet(c.keypair)), pm = new Polymarket(c);
-  const registry = new Registry(c.registry,c.dry), signal = new AbortController();
+  const registry = new Registry(c.registry,c.dry,async memo=>{await ch.ready(memo.m); await ch.send(memo,[]);});
+  const signal = new AbortController();
   const signer = ch.signer;
   // A local IPC name is exclusive and released by the OS when the owner exits.
   const writer = createServer(socket=>socket.destroy());
@@ -248,6 +309,9 @@ async function run() {
     log("started",{wallet:signer.toBase58(),dryRun:c.dry});
     while (!ch.stopping) {
       const start = Date.now();
+      for (const e of registry.entries) if (e.statusMemo) {
+        try { await registry.flush(e.m); } catch (error) { log("status_pending",{m:e.m,reason:message(error)}); }
+      }
       const live = () => registry.entries.filter(e=>e.status==="tracking" || e.status==="aligning");
       pm.subscribe(live().map(e=>e.pm.token));
       try { await refreshMirrors(ch,pm,registry); } catch (e) { log("mirror_skip",{reason:message(e)}); }

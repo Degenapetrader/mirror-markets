@@ -7,6 +7,10 @@ import { Chain } from "../src/chain.ts";
 test("devnet defaults and mandatory RPC/mint checks",()=>{
   assert.equal(config({}).dry,false); assert.equal(config({DRY_RUN:"true"}).openSeed,5e6);
   assert.throws(()=>config({PROGRAM_ID:Keypair.generate().publicKey.toBase58()}),/PROGRAM_ID/);
+  for (const key of ["SEED_LIQUIDITY_USDC","GROUP_OPEN_SEED_USDC"]) {
+    assert.throws(()=>config({[key]:"0.000999"}),/1000/);
+    assert.doesNotThrow(()=>config({[key]:"0.001"}));
+  }
   for (const RPC_URL of ["https://api.mainnet-beta.solana.com","https://api.mainnet-beta.solana.com/devnet",
     "https://api.devnet.solana.com.evil.example","http://api.devnet.solana.com","https://api.devnet.solana.com@evil.example"])
     assert.throws(()=>config({RPC_URL}),/devnet/);

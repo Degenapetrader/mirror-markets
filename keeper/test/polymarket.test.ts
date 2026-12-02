@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { dailySlugs, parseEvent, parseMarket, resolution, parseBook, quality, updateBooks, Polymarket, type Price } from "../src/polymarket.ts";
+import { heartbeat, dailySlugs, parseEvent, parseMarket, resolution, parseBook, quality, updateBooks, Polymarket, type Price } from "../src/polymarket.ts";
+import { EventEmitter } from "node:events";
+import WebSocket from "ws";
 import { config } from "../src/config.ts";
 
 const fixture = (name:string) => JSON.parse(readFileSync(new URL("./fixtures/"+name+".json",import.meta.url),"utf8"));
@@ -16,21 +18,25 @@ test("Gamma JSON strings and arrays preserve YES token, condition and group labe
 });
 test("only a closed exact string vector with resolved UMA when supplied is final",()=>{
   const m = event.markets[0];
-  for (const prices of [["0.5","0.5"],[1,0],["1.0","0"],["1","0","0"],[],["0","0"],"invalid",{}])
+  for (const prices of [undefined,"invalid",{},[],[1,0],["bad","0"],["1","0","0"]])
+    assert.equal(resolution(parseMarket({...m,closed:true,umaResolutionStatus:"resolved",outcomePrices:prices})),null);
+  for (const prices of [["0.5","0.5"],["1.0","0"],["0","0"]])
     assert.equal(resolution(parseMarket({...m,closed:true,umaResolutionStatus:"resolved",outcomePrices:prices})),"manual");
   for (const uma of ["proposed","disputed","",null]) assert.equal(resolution(parseMarket({...m,closed:true,
     outcomePrices:["1","0"],umaResolutionStatus:uma})),null);
   assert.equal(resolution(parseMarket({...m,outcomePrices:["1","0"]})),null);
   for (const [prices,result] of [[["1","0"],"yes"],[["0","1"],"no"]] as const)
     assert.equal(resolution(parseMarket({...m,closed:true,umaResolutionStatus:"resolved",outcomePrices:JSON.stringify(prices)})),result);
-  const closedTime = "2026-12-02T17:00:00Z", end = Date.parse(closedTime)+7200000;
-  for (const prices of [["1","0"],["0.5","0.5"]]) {
-    const p = parseMarket({...m,closedTime,closed:true,outcomePrices:prices});
-    assert.equal(resolution(p,end-1),null);
-    assert.equal(resolution(p,end),prices[0]==="1"?"yes":"manual");
-    assert.equal(resolution({...p,uma:"disputed"},end),null);
-    assert.equal(resolution({...p,closedTime:NaN},end),null);
-  }
+  assert.equal(resolution(parseMarket({...m,closed:true,closedTime:"2020-01-01T00:00:00Z",outcomePrices:["1","0"]})),null);
+});
+test("two unanswered heartbeats terminate the socket; PONG resets the deadline",t=>{
+  t.mock.timers.enable({apis:["setInterval"]});
+  let pings=0, terminated=0;
+  const ws=Object.assign(new EventEmitter(),{readyState:WebSocket.OPEN,send:()=>pings++,terminate:()=>terminated++});
+  const timer=heartbeat(ws as unknown as WebSocket);
+  t.mock.timers.tick(5000); assert.equal(pings,2); ws.emit("message","PONG");
+  t.mock.timers.tick(5000); t.mock.timers.tick(5000); assert.equal(terminated,0);
+  t.mock.timers.tick(5000); assert.equal(terminated,1); clearInterval(timer);
 });
 test("daily slugs use the current and next Eastern noon opening timestamps",()=>{
   const winter = new Date("2026-12-02T12:00:00Z");

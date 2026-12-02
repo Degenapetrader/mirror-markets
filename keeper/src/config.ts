@@ -56,6 +56,7 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     registry: resolve(root, env.REGISTRY_FILE ?? "shared/registry.json"),
     dry: env.DRY_RUN === "true"
   };
+  if (c.seed < 1000 || c.openSeed < 1000) throw new Error("Liquidity deposits require at least 1000 raw mUSDC");
   return c;
 }
 export type Config = ReturnType<typeof config>;

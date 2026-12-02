@@ -31,6 +31,9 @@ and watch the keeper pull prices back. Every keeper action is an on-chain transa
 3. **Keeper actions:** every keeper transaction (create, trade, settle, claim, deposit) includes a Memo
    `{"v":1,"k":"<create|trade|settle|claim|deposit|redeem>","m":"<market>","why":"<short reason>","ref":<polymarket
    price at decision, 4dp>,"pool":<pool price before, 4dp>,"after":<expected pool price after, 4dp or null>}`.
+   `ref` may be `null` on claim/redeem maintenance memos sent while the Polymarket price is unavailable.
+   Status changes: `{"v":1,"k":"status","m":"<market>","status":"opening|aligning|tracking|settled|manual",
+   "why":"<short>"}`; web applies the latest status memo over the build-time registry snapshot.
    Web's activity feed = `getSignaturesForAddress(keeperWallet)` + parse memo logs (`Program log: Memo (len N): "..."`).
 4. **Prices:** web reads Polymarket prices from the public CLOB (`https://clob.polymarket.com/midpoint?token_id=` or
    `/book`) and pool prices from chain via the SDK's market math (reserves rescaled to now).

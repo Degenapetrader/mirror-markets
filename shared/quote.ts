@@ -128,8 +128,21 @@ export function marketState(m: MarketLike, now = nowSecs()): MarketState {
   const lEff = lZero * Math.sqrt(secondsLeft);
   const lLast = lZero * Math.sqrt(Math.max(endTs - m.lastAccrualTs.toNumber(), 1));
   const scale = lLast > 0 ? lEff / lLast : 0;
-  const x = i80f48ToNumber(m.reserveYes) * scale;
-  const y = i80f48ToNumber(m.reserveNo) * scale;
+  let x = i80f48ToNumber(m.reserveYes) * scale;
+  let y = i80f48ToNumber(m.reserveNo) * scale;
+  if (lEff > 0 && !m.resolved && now > m.lastAccrualTs.toNumber()) {
+    const raw = capitalPhi((y-x)/lEff);
+    const clamped = Math.max(0.0001,Math.min(0.9999,raw));
+    if (raw !== clamped) {
+      let lo=-6, hi=6;
+      for (let i=0;i<52;i++) {
+        const z=(lo+hi)/2;
+        if (capitalPhi(z)<clamped) lo=z; else hi=z;
+      }
+      const z=(lo+hi)/2;
+      y=lEff*(z*clamped+phi(z)); x=y-lEff*z;
+    }
+  }
   const winner = m.winningSide === 1 ? "yes" : m.winningSide === 2 ? "no" : null;
   const price = winner ? (winner === "yes" ? 1 : 0) : lEff > 0 ? capitalPhi((y - x) / lEff) : 0.5;
   return {
@@ -202,6 +215,7 @@ export function quoteSwap(
 ): SwapQuote {
   const s = marketState(m, now);
   if (s.resolved || s.expired) throw new Error("market is resolved or expired: no swaps");
+  if (!(s.lEff > 0)) throw new Error("zero effective liquidity: no swaps");
   const usdcIn = direction === "usdcToYes" || direction === "usdcToNo";
   const usdcOut = direction === "yesToUsdc" || direction === "noToUsdc";
   const feeIn = usdcIn ? Math.floor((amountIn * SWAP_FEE_BPS_MATH) / 10_000) : 0;

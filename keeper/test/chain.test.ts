@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createRequire } from "node:module";
 import { Keypair, SendTransactionError, Transaction } from "@solana/web3.js";
+import type { LpPositionAccount } from "@pm-amm/sdk";
 import { Chain } from "../src/chain.ts";
 import { action } from "../src/memo.ts";
 import { config, root } from "../src/config.ts";
@@ -48,11 +50,46 @@ test("a definite simulation failure gets at most one newly signed retry",async t
   const hashes: (string|undefined)[] = [];
   ch.rpc.sendRawTransaction = async raw=>{
     hashes.push(Transaction.from(raw).recentBlockhash);
-    throw new SendTransactionError({action:"simulate",signature:"",transactionMessage:"slippage"});
+    throw new SendTransactionError({action:"simulate",signature:"",transactionMessage:"slippage",logs:["Program failed"]});
   };
   await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/Simulation failed/);
   assert.equal(hashes.length,2); assert.notEqual(hashes[0],hashes[1]);
   assert.deepEqual(ch.account(m.toBase58()),{exposure:0,alignedSpend:0});
+});
+test("only RPC -32002 or simulation logs authorize a fresh signature",async t=>{
+  const {ch,m,buy,ixs}=await setup(t);
+  let code=-32002, sends=0;
+  t.mock.method(globalThis,"fetch",async (_:unknown,init:RequestInit)=>{
+    const request=JSON.parse(init.body as string);
+    assert.equal(request.method,"sendTransaction"); sends++;
+    return Response.json({id:request.id,jsonrpc:"2.0",error:{code,message:"upstream error"}});
+  });
+  await assert.rejects(ch.send(buy,ixs,{cost:100}),/upstream error/);
+  assert.equal(sends,2); assert.equal(ch.account(m.toBase58()).pending,undefined);
+  code=429; await assert.rejects(ch.send(buy,ixs,{cost:100}),/Simulation failed/);
+  assert.equal(sends,3); assert.equal(ch.account(m.toBase58()).pending?.cost,100);
+});
+test("submission abort deadline is 20 seconds and the reservation survives the timeout",async t=>{
+  const {ch,buy,ixs}=await setup(t), controller=new AbortController();
+  t.mock.method(AbortSignal,"timeout",(ms:number)=>{assert.equal(ms,20_000); return controller.signal;});
+  t.mock.method(globalThis,"fetch",async (_:unknown,init:RequestInit)=>{
+    assert.equal(init.signal,controller.signal); controller.abort(new Error("submission timeout")); throw init.signal!.reason;
+  });
+  await assert.rejects(ch.send(buy,ixs,{cost:100}),/submission timeout/);
+  assert.ok(ch.account(buy.m).pending?.signature);
+});
+test("pruned initial and follow-up deposits debit only when their expected LP total exists",async t=>{
+  for (const previous of [0,5000]) for (const landed of [false,true]) {
+    const {ch,m,buy,ixs}=await setup(t);
+    ch.rpc.sendRawTransaction=async()=>{throw new Error("timeout");};
+    await assert.rejects(ch.send({...buy,k:"deposit"},ixs,{cost:2000,expectedDeposit:previous+2000}),/timeout/);
+    ch.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
+    ch.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[null]});
+    ch.rpc.getFirstAvailableBlock=async()=>50;
+    ch.lp=async(_,slot)=>{assert.equal(slot,120);return {collateralDeposited:{toNumber:()=>previous+(landed?2000:0)}} as LpPositionAccount;};
+    await ch.ready(m.toBase58());
+    assert.equal(ch.account(buy.m).exposure,landed?2000:0);assert.equal(ch.account(buy.m).pending,undefined);
+  }
 });
 test("expired ambiguous buys retain their budget when transaction history was pruned",async t=>{
   const {ch,m,buy,ixs} = await setup(t);
@@ -64,7 +101,7 @@ test("expired ambiguous buys retain their budget when transaction history was pr
   await assert.rejects(ch.ready(m.toBase58()),/pending/); assert.ok(ch.account(m.toBase58()).pending);
   ch.rpc.getSignatureStatuses = async()=>({context:{slot:120},value:[null]});
   await ch.ready(m.toBase58());
-  assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100});
+  assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:120});
 });
 test("confirmation backs off on 429, credits once and pins balance reads to confirmation",async t=>{
   const {ch,m,buy,ixs}=await setup(t); let polls=0;
@@ -81,6 +118,19 @@ test("confirmation backs off on 429, credits once and pins balance reads to conf
   assert.deepEqual(ch.account(m.toBase58()),{exposure:10,alignedSpend:100,confirmedSlot:50});
   ch.rpc.getMultipleAccountsInfo=async(_,opts)=>{assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:50});return [null,null,null];};
   await ch.balances(m);
+  const pinned:string[]=[];
+  ch.rpc.getAccountInfo=async(key,opts)=>{assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:50}); pinned.push(key.toBase58());return null;};
+  const g=ch.client.groupPda(1);
+  await ch.market(m); await ch.lp(m); await ch.group(g,ch.confirmationSlot(g.toBase58(),m.toBase58()));
+  assert.deepEqual(pinned,[m.toBase58(),ch.client.lpPosition(m,ch.signer).toBase58(),g.toBase58()]);
+  const {bn}:typeof import("@pm-amm/sdk")=createRequire(import.meta.url)("@pm-amm/sdk");
+  const data=await ch.client.program.coder.accounts.encode("lpPosition",{owner:ch.signer,market:m,shares:bn(1),
+    collateralDeposited:bn(1234),yesPerShareCheckpoint:bn(0),noPerShareCheckpoint:bn(0),bump:1,excessYes:bn(0),excessNo:bn(0)});
+  ch.rpc.getAccountInfo=async(_,opts)=>{
+    assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:50});
+    return {owner:ch.client.programId,executable:false,lamports:1,data};
+  };
+  assert.equal((await ch.lp(m))?.collateralDeposited.toNumber(),1234);
 });
 test("expired polling leaves pending; independent concurrent journal writes survive restart",async t=>{
   const {ch,key,c,file,buy,ixs}=await setup(t);
@@ -116,6 +166,19 @@ test("a failed submission-time book check sends nothing and releases the reserva
   ch.rpc.sendRawTransaction=async()=>{submissions++;throw new Error("unexpected send");};
   await assert.rejects(ch.send(buy,ixs,{cost:100,beforeSubmit:async()=>{throw new Error("book too wide");}}),/book too wide/);
   assert.equal(submissions,0); assert.deepEqual(ch.account(buy.m),{exposure:0,alignedSpend:0});
+});
+test("a status-only transaction is confirmed once and deduplicated across restart",async t=>{
+  const {ch,buy,file,c,key}=await setup(t); let sends=0;
+  const memo={v:1,k:"status",m:buy.m,status:"tracking",why:"seed confirmed"} as const;
+  ch.rpc.sendRawTransaction=async bytes=>{
+    const tx=Transaction.from(bytes); assert.equal(tx.instructions.length,1);
+    assert.deepEqual(JSON.parse(tx.instructions[0].data.toString()),memo); sends++; return "sig";
+  };
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:55},value:[{slot:55,confirmationStatus:"confirmed",confirmations:1,err:null}]});
+  await ch.send(memo,[]);
+  const resumed=new Chain(c,key,file); await resumed.load();
+  resumed.rpc.getLatestBlockhashAndContext=async()=>assert.fail("duplicate status transaction");
+  await resumed.send(memo,[]);assert.equal(sends,1);
 });
 test("dry-run never signs or submits and caps reject before submission",async t=>{
   const {ch,dir,buy,ixs} = await setup(t,true);

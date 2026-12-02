@@ -1,6 +1,6 @@
 import { readFile, rename, writeFile, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import type { Entry, Status } from "./memo.ts";
+import type { Entry, Status, StatusMemo } from "./memo.ts";
 
 export async function readJson<T>(path: string): Promise<T> {
   return JSON.parse(await readFile(path, "utf8"));
@@ -16,7 +16,10 @@ export async function atomicJson(path: string, value: unknown) {
 }
 export class Registry {
   entries: Entry[] = [];
-  constructor(path: string, dry: boolean) { this.path = path; this.dry = dry; }
+  private publish?: (memo:StatusMemo)=>Promise<void>;
+  constructor(path: string, dry: boolean, publish?: (memo:StatusMemo)=>Promise<void>) {
+    this.path = path; this.dry = dry; this.publish=publish;
+  }
   private path: string;
   private dry: boolean;
   private pending = Promise.resolve();
@@ -35,18 +38,34 @@ export class Registry {
     this.pending = write.catch(() => {});
     return write;
   }
-  append(...records: Entry[]) {
-    return this.update(entries => {
-      const missing = records.filter(r=>!entries.some(e=>e.m===r.m));
-      return missing.length ? [...entries,...missing] : entries;
-    });
+  private transition(entry:Entry,status:Status,why:string):Entry {
+    return {...entry,status,...(this.publish ? {statusMemo:{v:1,k:"status",m:entry.m,status,why}} : {})};
   }
-  status(markets: string[], status: Status) {
-    return this.update(entries => entries.some(e => markets.includes(e.m) && e.status !== status)
+  async flush(m:string) {
+    const memo=this.entries.find(e=>e.m===m)?.statusMemo;
+    if (!memo || !this.publish) return;
+    await this.publish(memo);
+    await this.update(entries=>entries.map(e=>{
+      if (e.statusMemo!==memo) return e;
+      const {statusMemo,...record}=e;
+      return record;
+    }));
+  }
+  async append(...records: Entry[]) {
+    await this.update(entries => {
+      const missing = records.filter(r=>!entries.some(e=>e.m===r.m));
+      return missing.length ? [...entries,...missing.map(e=>this.transition(e,e.status,"mirror opening planned"))] : entries;
+    });
+    for (const r of records) await this.flush(r.m);
+  }
+  async status(markets: string[], status: Status, why:string) {
+    for (const m of markets) await this.flush(m);
+    await this.update(entries => entries.some(e => markets.includes(e.m) && e.status !== status)
       ? entries.map(e => {
-        if (!markets.includes(e.m)) return e;
+        if (!markets.includes(e.m) || e.status===status) return e;
         const {opening,...mapping} = e;
-        return {...mapping,status};
+        return this.transition(mapping,status,why);
       }) : entries);
+    for (const m of markets) await this.flush(m);
   }
 }

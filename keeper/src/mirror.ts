@@ -33,7 +33,7 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     }
   }
   async function resume(e: Entry, slots?: PublicKey[]) {
-    const {opening,status,...mapping} = e;
+    const {opening,status,statusMemo,...mapping} = e;
     if (!opening) throw new Error("Missing opening plan");
     const {end,group} = opening, key = new PublicKey(e.m);
     await ch.ready(e.m);
@@ -42,6 +42,12 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     if (!client.marketPda(marketId).equals(key) || (existing && (existing.endTs.toNumber() !== end ||
         (!existing.group.equals(PublicKey.default) && existing.group.toBase58() !== e.g))))
       throw new Error("Existing market mapping mismatch");
+    const expired=end<=Math.floor(Date.now()/1000);
+    if (expired && !existing) {
+      const why="expired before market slot was created";
+      log("manual",{m:e.m,why});
+      await registry.status([e.m],"manual",why); return;
+    }
     let ref = opening.ref;
     if (!existing && !group) ref = (await pm.usable(e.pm.token)).mid;
     const bps = existing?.initialPriceBps ?? (group ? Math.floor(10000/group.count) : Math.max(100,Math.min(9900,Math.round(ref*10000))));
@@ -51,19 +57,32 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       await ch.send(action("create",e.m,"open mirror",ref,price,price),
         [await client.ix.initializeMarket({authority,marketId,endTs:end,name:e.label,initialPriceBps:bps})],{mapping});
     } else ch.account(e.m);
-    const lp = existing && await client.fetchLpPosition(key,authority);
+    const lp = existing && !expired ? await ch.lp(key) : null;
     const amount = group ? ch.c.openSeed : ch.c.seed;
     const deposited = lp?.collateralDeposited.toNumber() ?? 0;
     if (deposited > 0 && deposited < amount) throw new Error("Unexpected partial opening deposit");
-    const slot = group && slots?.[group.index];
+    let slot = group && slots?.[group.index];
+    if (group && existing && !slot?.equals(key)) {
+      const header=await ch.group(new PublicKey(e.g!),ch.confirmationSlot(e.g!,e.m));
+      slot=header?.legs[group.index];
+    }
     if (slot && !slot.equals(PublicKey.default) && !slot.equals(key)) throw new Error("Group slot mismatch");
     const ixs = [];
-    if (!deposited) ixs.push(await client.ix.depositLiquidity({signer:authority,market:key,amount}));
+    let settlement=expired;
+    if (!settlement && !deposited) {
+      const p=await pm.market(e.pm.slug);
+      if (p.cond!==e.pm.cond || p.token!==e.pm.token) throw new Error("Gamma identity differs from opening plan");
+      settlement=p.closed || end<=Math.floor(Date.now()/1000);
+      if (!settlement) ixs.push(await client.ix.depositLiquidity({signer:authority,market:key,amount}));
+    }
     if (group && !slot?.equals(key)) ixs.push(await client.ix.attachLegToGroup({authority,market:key,
       group:new PublicKey(e.g!),legIndex:group.index}));
-    if (ixs.length) await ch.send(action("deposit",e.m,group ? "seed and attach group leg" : "seed mirror",ref,price,price),
-      ixs,{cost:deposited ? 0 : amount});
-    if (!ch.c.dry) await registry.status([e.m],group ? "aligning" : "tracking");
+    const cost=deposited || settlement ? 0 : amount;
+    if (ixs.length) await ch.send(action(settlement?"settle":"deposit",e.m,settlement ? "attach leg for settlement" :
+      group ? "seed and attach group leg" : "seed mirror",settlement?null:ref,price,price),ixs,
+      {cost,expectedDeposit:cost ? deposited+cost : undefined,validUntil:cost ? end*1000 : undefined});
+    if (!ch.c.dry) await registry.status([e.m],settlement || !group ? "tracking" : "aligning",
+      settlement ? "opening ended; awaiting settlement" : "opening seed confirmed");
   }
   async function resumeGroup(g: string) {
     const legs = registry.entries.filter(e=>e.g===g).sort((a,b)=>a.pm.cond < b.pm.cond ? -1 : a.pm.cond > b.pm.cond ? 1 : 0);
@@ -73,10 +92,16 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     const key = client.groupPda(groupId);
     if (key.toBase58()!==g || legs.length!==count) throw new Error("Incomplete group opening plan");
     await ch.ready(g); // Includes headers journaled by the previous keeper.
-    const header = await ch.group(key);
-    if (header && (header.legCount!==count || header.endTs.toNumber()!==opening.end)) throw new Error("Group definition mismatch");
+    let header = await ch.group(key,ch.confirmationSlot(g,...legs.map(e=>e.m)));
     if (!header) {
       await ch.ready(legs[0].m);
+      header=await ch.group(key,ch.confirmationSlot(g,...legs.map(e=>e.m)));
+    }
+    if (header && (header.legCount!==count || header.endTs.toNumber()!==opening.end)) throw new Error("Group definition mismatch");
+    if (!header) {
+      if (opening.end<=Math.floor(Date.now()/1000)) {
+        await registry.status(legs.map(e=>e.m),"manual","group expired before header creation"); return;
+      }
       const equal = Math.floor(10000/count)/10000;
       await ch.send(action("create",legs[0].m,"open group at equal odds",opening.ref,equal,equal),
         [await client.ix.initializeGroupMarket({authority,groupId,endTs:opening.end,name,legCount:count})]);
@@ -96,7 +121,7 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     const groupId = id(authority.toBase58(),"group",eventSlug), key = client.groupPda(groupId), g = key.toBase58();
     const records = registry.entries.filter(e=>e.g===g);
     if (records.some(e=>e.status==="opening")) return;
-    const existing = await ch.group(key);
+    const existing = await ch.group(key,ch.confirmationSlot(g,...records.map(e=>e.m)));
     if (existing && records.length===existing.legCount) return;
     if (ch.c.seed + ch.c.openSeed > ch.c.maxExposure) throw new Error("Group deposits exceed exposure cap");
     const e = await pm.event(eventSlug);

@@ -11,6 +11,8 @@ export function sizeTrade(m: MarketLike, ref: number, inv: Inventory, limits: Li
   if (!Number.isFinite(ref) || ref < 0 || ref > 1) return none("invalid reference");
   if (![...Object.values(inv), limits.maxTrade, limits.maxExposure, alignRemaining ?? 0]
       .every(n => Number.isSafeInteger(n) && n >= 0)) return none("invalid balance or cap");
+  const depth = marketState(m,now+60).lEff;
+  if (!(depth > 0)) return none("market expires within execution horizon");
   const sign = ref > pool.price ? 1 : -1;
   const gap = Math.abs(ref - pool.price) * 100;
   if (gap <= limits.band) return none("within target band");
@@ -26,7 +28,7 @@ export function sizeTrade(m: MarketLike, ref: number, inv: Inventory, limits: Li
     while (lo < hi) {
       const mid = lo + Math.ceil((hi - lo) / 2);
       const q = quoteSwap(m, direction, mid, now);
-      if (sign * (q.priceAfter - target) <= 0) lo = mid;
+      if (sign * (q.priceAfter - target) <= 0 && sign*(quoteSwap(m,direction,mid,now+60).priceAfter-ref)<0) lo = mid;
       else hi = mid - 1;
     }
     if (!lo) return none("below raw-unit precision");
@@ -44,10 +46,11 @@ export function sizeTrade(m: MarketLike, ref: number, inv: Inventory, limits: Li
         }
         return (low+high)/2;
       };
-      const reserve = (z:number) => pool.lEff*(z*capitalPhi(z)+phi(z));
+      const reserve = (z:number) => depth*(z*capitalPhi(z)+phi(z));
       const finish = inverse(capitalPhi,p), net = lo-quote.fee;
       const begin = inverse(reserve,reserve(finish)-net);
-      boundary = Math.floor(pool.lEff*(finish-begin) - (free ? net : 0)) + 1;
+      if (reserve(finish)-net <= reserve(-6)) return none("input exceeds reference depth at execution");
+      boundary = Math.floor(depth*(finish-begin) - (free ? net : 0)) + 1;
     }
     const minimum = Math.max(minOutput(quote),boundary);
     if (!minOutput(quote) || minimum > quote.out || !(sign * (quote.priceAfter - pool.price) > 0)) return none("no executable improvement");

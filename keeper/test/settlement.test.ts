@@ -53,7 +53,7 @@ test("closed ambiguous binary goes manual, exact final binary settles, claims re
   // During an outage, a worthwhile pair still redeems, but dust residuals/pairs do not.
   const m=markets[1],e=r.entries[1];
   r.entries=[e]; ch.client.fetchMarket=async()=>m; m.resolved=false;m.winningSide=0;m.endTs=bn(end+86400);
-  await r.status([e.m],"tracking"); lp.excessNo=bn(274); pm.market=async()=>{throw new Error("offline");};
+  await r.status([e.m],"tracking","test setup"); lp.excessNo=bn(274); pm.market=async()=>{throw new Error("offline");};
   let pairs=274;
   ch.balances=async()=>({yes:pairs,no:pairs,usdc:0});
   ch.send=async memo=>{decisions.push(memo.why);return 53;};

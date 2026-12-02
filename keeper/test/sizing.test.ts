@@ -7,7 +7,7 @@ const field = (n:number) => ({toNumber:()=>n});
 const fixed = (n:number) => BigInt(Math.round(n*scale));
 function market(z=0) {
   const y = l*(z*capitalPhi(z)+phi(z));
-  return {endTs:field(clock+100),lastAccrualTs:field(clock),lZero:fixed(l/10),reserveYes:fixed(y-l*z),
+  return {endTs:field(clock+10000),lastAccrualTs:field(clock),lZero:fixed(l/100),reserveYes:fixed(y-l*z),
     reserveNo:fixed(y),resolved:false,winningSide:0};
 }
 const inv = {yes:0,no:0,usdc:150e6,exposure:100e6};
@@ -47,11 +47,11 @@ test("no trade below thresholds, inside band, at expiry or with unusable inputs"
     assert.equal(d.trade,null); assert.ok(d.reason);
   }
   for (const r of [.475,.525,NaN,-1,2]) assert.equal(sizeTrade(market(),r,inv,limits,clock).trade,null);
-  for (const at of [clock+100,clock+101]) {
+  for (const at of [clock+10000,clock+10001]) {
     const {lEff,x,y} = marketState(market(),at);
     assert.deepEqual([lEff,x,y],[0,0,0]);
   }
-  assert.equal(sizeTrade(market(),.7,inv,limits,clock+100).trade,null);
+  assert.equal(sizeTrade(market(),.7,inv,limits,clock+9940).trade,null);
   assert.equal(sizeTrade({...market(),resolved:true},.7,inv,limits,clock).trade,null);
   assert.equal(sizeTrade(market(),.7,{...inv,usdc:NaN},limits,clock).trade,null);
 });
@@ -62,12 +62,23 @@ test("an execution just across the reference fails its output floor in each dire
     let low=0,high=.5;
     for(let i=0;i<42;i++) {
       const mid=(low+high)/2;
-      const q=quoteSwap(market(sign*mid),t.direction,t.amountIn,clock);
+      const q=quoteSwap(market(sign*mid),t.direction,t.amountIn,clock+60);
       if(sign*(q.priceAfter-ref)>0) high=mid; else low=mid;
     }
-    const crossed=quoteSwap(market(sign*(high+.000001)),t.direction,t.amountIn,clock);
+    const crossed=quoteSwap(market(sign*(high+.000001)),t.direction,t.amountIn,clock+60);
     assert.ok(crossed.out>=Math.floor(t.quote.out*.99)); assert.ok(crossed.out<t.minOutput);
   }
+});
+test("accrual clamps both extreme prices and rebuilds on-curve reserves; zero depth has no quote",()=>{
+  for (const z of [-5,5]) {
+    const m=market(z), before=marketState(m,clock), after=marketState(m,clock+60);
+    const bound=z<0?.0001:.9999;
+    assert.ok(Math.abs(after.price-bound)<1e-12);
+    assert.ok(Math.abs(before.price-bound)>1e-5);
+    const u=(after.y-after.x)/after.lEff;
+    assert.ok(Math.abs(after.y/after.lEff-(u*bound+phi(u)))<1e-12);
+  }
+  assert.throws(()=>quoteSwap({...market(),lZero:0n},"noToYes",100,clock),/zero effective liquidity/);
 });
 test("dust inventory falls through to an eligible paid buy",()=>{
   assert.equal(sizeTrade(market(),.8,{...inv,no:1},limits,clock).trade?.direction,"usdcToYes");
@@ -75,9 +86,9 @@ test("dust inventory falls through to an eligible paid buy",()=>{
 });
 test("rescaling idle pools preserves price and sizes against the current depth",()=>{
   for (const z of [-2.05,2.05]) {
-    const m = market(z), old = marketState(m,clock), current = marketState(m,clock+75);
+    const m = market(z), old = marketState(m,clock), current = marketState(m,clock+7500);
     assert.equal(current.lEff,old.lEff/2); assert.equal(current.price,old.price);
-    const ref = z>0?.91:.09, t = sizeTrade(m,ref,inv,limits,clock+75).trade!;
+    const ref = z>0?.91:.09, t = sizeTrade(m,ref,inv,limits,clock+7500).trade!;
     assert.ok(Math.abs(Math.abs(t.quote.priceAfter-ref)-.005)<1e-6);
   }
 });

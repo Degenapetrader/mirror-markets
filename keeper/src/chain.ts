@@ -1,12 +1,13 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, Transaction, type TransactionInstruction } from "@solana/web3.js";
+import { Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, type TransactionInstruction } from "@solana/web3.js";
+import type { MarketAccount, GroupMarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, unpackAccount } from "@solana/spl-token";
 import { createMemoInstruction } from "@solana/spl-memo";
 import { devnet, root, type Config } from "./config.ts";
 import { atomicJson, readJson } from "./registry.ts";
-import { encodeMemo, type Action, type Mapping } from "./memo.ts";
+import { encodeMemo, type Action, type Entry, type Mapping, type StatusMemo, type Status } from "./memo.ts";
 
 const require = createRequire(import.meta.url);
 // SDK 0.2.0's ESM build imports BN as a named export of the CommonJS Anchor package.
@@ -16,13 +17,28 @@ export const log = (event: string, fields: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ time: new Date().toISOString(), event, ...fields }));
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number };
-interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending }
+async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
+  const limit=AbortSignal.timeout(20_000);
+  const response=await fetch(input,{...init,signal:init?.signal ? AbortSignal.any([init.signal,limit]) : limit});
+  if (response.ok && typeof init?.body==="string") {
+    const request=JSON.parse(init.body);
+    if (request.method==="sendTransaction") {
+      const reply=await response.clone().json();
+      // web3.js drops the RPC code when constructing SendTransactionError.
+      if (reply.id===request.id && reply.error?.code===-32002) throw new SolanaJSONRPCError(reply.error);
+    }
+  }
+  return response;
+}
+type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number;
+  expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
+interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status }
 type Journal = { wallet: string; program: string; accounts: Record<string,Account> };
-export function buildTransaction(signer: PublicKey, ixs: TransactionInstruction[], memos: (Action|Mapping)[]) {
+export function buildTransaction(signer: PublicKey, ixs: TransactionInstruction[], memos: (Action|Mapping|StatusMemo)[]) {
   if (!memos.length) throw new Error("Missing transaction memo");
-  return new Transaction({feePayer: signer}).add(ComputeBudgetProgram.setComputeUnitLimit({units:sdk.CU.HEAVY}),
-    ...ixs, ...memos.map(m => createMemoInstruction(encodeMemo(m))));
+  const tx=new Transaction({feePayer:signer});
+  if (ixs.length) tx.add(ComputeBudgetProgram.setComputeUnitLimit({units:sdk.CU.HEAVY}),...ixs);
+  return tx.add(...memos.map(m=>createMemoInstruction(encodeMemo(m))));
 }
 
 export class Chain {
@@ -37,13 +53,13 @@ export class Chain {
   private writes = Promise.resolve();
   constructor(c: Config, key: Keypair, file = join(root, "keeper", ".keeper-state.json")) {
     this.c = c; this.key = key; this.signer = key.publicKey; this.file = file;
-    this.rpc = new Connection(c.rpc, {commitment:"confirmed", disableRetryOnRateLimit:true});
+    this.rpc = new Connection(c.rpc, {commitment:"confirmed", disableRetryOnRateLimit:true,fetch:rpcFetch});
     this.client = sdk.PmAmmClient.readOnly(this.rpc, new PublicKey(c.program), new PublicKey(c.mint));
     this.state = {wallet: this.signer.toBase58(), program:c.program, accounts:{}};
   }
   async load() {
     if (new URL(this.c.rpc).origin !== devnet) {
-      const [actual,expected] = await Promise.all([this.rpc.getGenesisHash(),new Connection(devnet).getGenesisHash()]);
+      const [actual,expected] = await Promise.all([this.rpc.getGenesisHash(),new Connection(devnet,{fetch:rpcFetch,disableRetryOnRateLimit:true}).getGenesisHash()]);
       if (actual !== expected) throw new Error("RPC genesis hash differs from Solana devnet");
     }
     try {
@@ -74,7 +90,8 @@ export class Chain {
       const {pending,...rest} = a;
       return {...rest,exposure: Math.max(0,a.exposure + (success ? p.cost : 0)),
         alignedSpend:a.alignedSpend + (success ? p.align : 0),
-        ...(success && slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
+        ...(success && p.status ? {status:p.status} : {}),
+        ...(slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
     });
   }
   // Reconcile before reading positions or making a new decision, including after a crash.
@@ -92,21 +109,34 @@ export class Chain {
       if (!s && seen.context.slot >= root.absoluteSlot) {
         const pruned = await this.rpc.getFirstAvailableBlock() > p.slot;
         // Pruned history cannot prove a buy was dropped. Retain its gross debit, never an uncertain credit.
-        await this.finish(m,p,pruned && p.cost > 0);
-        if (pruned) log("pruned_confirmation",{m,signature:p.signature,reserved:Math.max(0,p.cost)});
+        let debit=pruned && p.cost>0;
+        let expected=p.expectedDeposit;
+        if (debit && !p.kind && !p.align) {
+          // Older journals lack an instruction kind. Only infer a deposit in a phase that permits no paid tracking buys.
+          const entry=(await readJson<Entry[]>(this.c.registry)).find(e=>e.m===m);
+          if (entry?.status==="opening") expected=p.cost;
+          if (entry?.status==="aligning") expected=this.c.openSeed+p.cost;
+        }
+        if (debit && expected !== undefined) {
+          const lp=await this.lp(new PublicKey(m),root.absoluteSlot);
+          debit=(lp?.collateralDeposited.toNumber() ?? 0)>=expected;
+        }
+        await this.finish(m,p,debit,root.absoluteSlot);
+        if (pruned) log("pruned_confirmation",{m,signature:p.signature,reserved:debit?p.cost:0});
         return;
       }
     }
     if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) throw new Error("Confirmation pending " + p.signature);
     await this.finish(m,p,!s.err,s.slot);
   }
-  async send(memo: Action, ixs: TransactionInstruction[], options: {
-    mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>
+  async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options: {
+    mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number
   } = {}) {
     const m = memo.m, cost = options.cost ?? 0, align = options.align ?? 0;
     let original = this.state.accounts[m];
     const a = original ? this.account(m) : {exposure:0, alignedSpend:0};
-    if (!this.c.dry && memo.k !== "create" && !this.state.accounts[m])
+    if (memo.k==="status" && !a.pending && a.status===memo.status) return a.confirmedSlot;
+    if (!this.c.dry && memo.k !== "create" && !(memo.k==="status" && (memo.status==="opening" || memo.status==="manual")) && !this.state.accounts[m])
       throw new Error("Missing keeper accounting for " + m);
     if (a.pending) throw new Error("Previous transaction pending");
     if (!Number.isSafeInteger(cost) || !Number.isSafeInteger(align) || align < 0 ||
@@ -126,7 +156,8 @@ export class Chain {
       tx.sign(this.key);
       const bytes = tx.serialize();
       const signature = anchor.utils.bytes.bs58.encode(tx.signature!);
-      const pending = {signature, slot:latest.context.slot, lastValidBlockHeight:b.lastValidBlockHeight, cost, align};
+      const pending = {signature, slot:latest.context.slot, lastValidBlockHeight:b.lastValidBlockHeight, cost, align,
+        expectedDeposit:options.expectedDeposit,kind:memo.k,status:memo.k==="status"?memo.status:undefined};
       await this.save(m,current=>{
         if (current !== original) throw new Error("Market journal changed during decision");
         return {...a,pending};
@@ -164,7 +195,8 @@ export class Chain {
         if (!confirmed) throw new Error("Confirmation pending " + signature);
       } catch (e) {
         // A timeout may have landed. Leave the signature reserved until the next chain read.
-        if (!(e instanceof SendTransactionError && /^simulation failed/i.test(e.message))) throw e;
+        if (!(e instanceof SolanaJSONRPCError && e.code===-32002) &&
+            !(e instanceof SendTransactionError && e.transactionError.logs?.length)) throw e;
         await this.finish(m,pending,false);
         original = this.state.accounts[m];
         if (attempt) throw e;
@@ -176,14 +208,28 @@ export class Chain {
       if (attempt) throw new Error("Transaction failed " + signature);
     }
   }
+  confirmationSlot(...markets:string[]) {
+    return Math.max(0,...markets.map(m=>this.state.accounts[m]?.confirmedSlot ?? 0));
+  }
+  private async pinned<T>(name:string,key:PublicKey,minContextSlot:number):Promise<T|null> {
+    const info=await this.rpc.getAccountInfo(key,{commitment:"confirmed",minContextSlot});
+    if (!info) return null;
+    if (!info.owner.equals(this.client.programId)) throw new Error("Unexpected pm-AMM account owner");
+    return this.client.program.coder.accounts.decode<T>(name,info.data);
+  }
+  async lp(market:PublicKey, minContextSlot=this.confirmationSlot(market.toBase58())) {
+    return minContextSlot ? this.pinned<LpPositionAccount>("lpPosition",this.client.lpPosition(market,this.signer),minContextSlot)
+      : this.client.fetchLpPosition(market,this.signer);
+  }
   async market(key: PublicKey) {
-    const a = await this.client.fetchMarket(key);
+    const slot=this.confirmationSlot(key.toBase58());
+    const a = slot ? await this.pinned<MarketAccount>("market",key,slot) : await this.client.fetchMarket(key);
     if (a && (!a.authority.equals(this.signer) || !a.collateralMint.equals(this.client.collateralMint)))
       throw new Error("Market authority or collateral mismatch");
     return a;
   }
-  async group(key: PublicKey) {
-    const g = await this.client.fetchGroup(key);
+  async group(key: PublicKey, minContextSlot=this.confirmationSlot(key.toBase58())) {
+    const g = minContextSlot ? await this.pinned<GroupMarketAccount>("groupMarket",key,minContextSlot) : await this.client.fetchGroup(key);
     if (g && !g.authority.equals(this.signer)) throw new Error("Group authority mismatch");
     return g;
   }

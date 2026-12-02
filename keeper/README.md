@@ -7,7 +7,7 @@ Mirror Markets mirrors Polymarket odds into Solana devnet pm-AMM pools. Its wall
 Use Node 22 LTS with native TypeScript stripping and the installed dependencies. Run these commands in PowerShell. For a new wallet, run the setup once. The keypair file is created exclusively outside the checkout. Protect it with your user account's filesystem permissions.
 
 ```powershell
-Set-Location 'C:\Users\Administrator\Desktop\OSS\hackathon\pricekeeper\keeper'
+Set-Location keeper   # from the repo root
 if (!(Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 $env:KEEPER_KEYPAIR = Join-Path $env:USERPROFILE '.pricekeeper-devnet.keypair.json'
 if (!(Test-Path -LiteralPath $env:KEEPER_KEYPAIR)) {

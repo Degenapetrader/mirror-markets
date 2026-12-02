@@ -11,5 +11,187 @@
     "g": null,
     "label": "Above $3.00",
     "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "2m1NcywJfraVrhHBD21Du8QTUm9LJPsVFdDmb2sAPPsX",
+    "pm": {
+      "slug": "will-google-have-the-best-ai-model-at-the-end-of-december-2026",
+      "token": "46179164836162469124070224186387483861653666680647006036020478594822732769561",
+      "cond": "0x94f240d042917cabd55f0bcbcac7d4d2accd4436773bf91596f76572cac643cb"
+    },
+    "g": null,
+    "label": "Google",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "GWd2KCUofxq35iEqDS2wjLRwdGsorWuHogoYGpfBMjm",
+    "pm": {
+      "slug": "will-crude-oil-reach-a-new-all-time-high-by-march-31-2027",
+      "token": "51251604994766856999647246809850754990137075178891192570660717807782107590329",
+      "cond": "0x352b48203f4838cf28f6065ac9d55798c411664723749f3166f0abe3bf64efa4"
+    },
+    "g": null,
+    "label": "March 31, 2027",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "D6sUJELtspiXYnCh41Zxsp9q2NAQZ2oNXu89gWZDW1ba",
+    "pm": {
+      "slug": "jensen-huang-announced-resignation-or-removal-again-by-december-31-2027",
+      "token": "99540391207512166084640280447849029309674994062908530285437628297647942788086",
+      "cond": "0x648d2923c599233086a8b4aebf7755212c2c97a715e7994d88afc91c1d47fd7a"
+    },
+    "g": null,
+    "label": "December 31, 2027",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "9bt7Y5t9gnFz6LhRNapzL43nAGSw2pCxX9cvxtRfB7gz",
+    "pm": {
+      "slug": "btc-updown-1d-1796144400",
+      "token": "8570007090867670113499912541681784815140389389577526730524931668197018415902",
+      "cond": "0x83e24bfd887382051054ebeafb575444fe57e8fc3a2af8d2ab14e90406788420"
+    },
+    "g": null,
+    "label": "Bitcoin Up or Down on December 2?",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "4fckcZ5mx2rRadAdxmx5a5UWTTiEg6qUoCNyZfhtDhyn",
+    "pm": {
+      "slug": "eth-updown-1d-1796144400",
+      "token": "90395900587473933539968895056814808834094111154988659453106880492664475569519",
+      "cond": "0xc22cbabcf6381c755bf37e45faf29337e3feb9ddb30e00ab90551ea1c9789bf5"
+    },
+    "g": null,
+    "label": "Ethereum Up or Down on December 2?",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "Cgn7b1kiAeqtoYwb7FLGgT1y67EZLUBWBJr6rfLWNwWg",
+    "pm": {
+      "slug": "sol-updown-1d-1796144400",
+      "token": "1901885929979095865040409003223656344292328690563427832033292873225404072764",
+      "cond": "0x9757057da0eff88ed4e5a6fb058c7cd1d05480e7c665278bc9c4630dfc109b3f"
+    },
+    "g": null,
+    "label": "Solana Up or Down on December 2?",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "2sYvxTfxUHtvowW1tp6HggRBrfiX4j547NgQs2C3k2LV",
+    "pm": {
+      "slug": "will-the-fed-decrease-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815504",
+      "token": "55531205670373260499988385930313327116586167390725681551489621136380793885916",
+      "cond": "0x0bbe79a986a3f84ea82ebe714159fcfaa488f80df878599e2cd9297ea57ee60f"
+    },
+    "g": "B3khxeufgf1e5fRbEFx3cwMexjpybDvC7Tr8vdTgxZ7H",
+    "label": "25 bps decrease",
+    "status": "aligning"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "DwtoposCSw8NHs3hCft6Vwd4ZsbzXHXhMJAnYj9EpMca",
+    "pm": {
+      "slug": "will-the-fed-increase-interest-rates-by-50-bps-after-the-january-2027-meeting-20260729233815507",
+      "token": "42452047366442275682382090045397807109079755041679563479952649068752467853296",
+      "cond": "0x21cd6160d9de634104b719d50afa4a8ebfa3d0cd10609bf752c77b66f7bbd6a7"
+    },
+    "g": "B3khxeufgf1e5fRbEFx3cwMexjpybDvC7Tr8vdTgxZ7H",
+    "label": "50+ bps increase",
+    "status": "aligning"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "Bn5NNHAiPDJ6xtN7F8h1ReVa2MtedKSY9o4ufnRqTKdZ",
+    "pm": {
+      "slug": "will-the-fed-increase-interest-rates-by-25-bps-after-the-january-2027-meeting-20260729233815506",
+      "token": "58421987972100586826330616250690474504359298033602990223828098109695719571344",
+      "cond": "0x50642b28be893e8752649e9ae6d687558fc5dcfeeecd10713cf59ef6ea0edce4"
+    },
+    "g": "B3khxeufgf1e5fRbEFx3cwMexjpybDvC7Tr8vdTgxZ7H",
+    "label": "25 bps increase",
+    "status": "aligning"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "HsaWYLd3VUhz6WSKtfUEF7XKhkfuzD3gURAjfWouxgpT",
+    "pm": {
+      "slug": "will-there-be-no-change-in-fed-interest-rates-after-the-january-2027-meeting-20260729233815505",
+      "token": "63563009510989471204377539732457086916124654411092982704760023438039220215330",
+      "cond": "0xf6e7c89ec4b5d3c887ed9b70dfbcac9392e287367783ce475d32e8c16ed9f61c"
+    },
+    "g": "B3khxeufgf1e5fRbEFx3cwMexjpybDvC7Tr8vdTgxZ7H",
+    "label": "No change",
+    "status": "aligning"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "5iuAZ3wvjX62NdvKNXUWL51BhP1LDm6mBg5aj3raEcLp",
+    "pm": {
+      "slug": "will-the-fed-decrease-interest-rates-by-50-bps-after-the-january-2027-meeting-20260729233815503",
+      "token": "45053521911672808043600263178798111402897730682087979734684574823004307023433",
+      "cond": "0xfd0fb47daa40f79ed1bd8a0645d028c4583391b70860e4447f93b3b9fe797865"
+    },
+    "g": "B3khxeufgf1e5fRbEFx3cwMexjpybDvC7Tr8vdTgxZ7H",
+    "label": "50+ bps decrease",
+    "status": "aligning"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "2eXYgpgB2Uo12PzNLibAi9upBtJY4JK3hUstmV34L5pq",
+    "pm": {
+      "slug": "btc-updown-1d-1796230800",
+      "token": "872110897999517824679629092642488323621543798950988794788769913726369267712",
+      "cond": "0x01ed98e711c513ec441324bb99510aa99a000000000000000000000000000000"
+    },
+    "g": null,
+    "label": "Bitcoin Up or Down on December 3?",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "Br6XALbBgXh97qt5EiUHWvns66yu38b2sNtYSENxo87d",
+    "pm": {
+      "slug": "eth-updown-1d-1796230800",
+      "token": "663817827059502971354681847996103513687737806408108907518527547183835643904",
+      "cond": "0x0177b523abafc338350b144e446dee14a4000000000000000000000000000000"
+    },
+    "g": null,
+    "label": "Ethereum Up or Down on December 3?",
+    "status": "tracking"
+  },
+  {
+    "v": 1,
+    "k": "mirror",
+    "m": "H36M1YLyEKwRHs684WyLoXp853GXRCwAwhnysgECVo6V",
+    "pm": {
+      "slug": "sol-updown-1d-1796230800",
+      "token": "820850844438993703525645136819366223622872473777163099651561018344792391680",
+      "cond": "0x01d095ca0288dbb88d2654e957d01fcc80000000000000000000000000000000"
+    },
+    "g": null,
+    "label": "Solana Up or Down on December 3?",
+    "status": "tracking"
   }
 ]

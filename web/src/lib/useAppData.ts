@@ -1,0 +1,381 @@
+/**
+ * One polite poll loop for everything the page shows: at most one refresh
+ * every POLL_MS, doubled after a 429 (up to POLL_MAX_MS), paused while the tab
+ * is hidden. Each source fails on its own, so a Polymarket outage still
+ * leaves pool prices on screen.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PublicKey } from "@solana/web3.js";
+import type { MarketAccount } from "@pm-amm/sdk";
+import { CONFIG, POLL_MAX_MS, POLL_MS } from "../config";
+import {
+  checkDevnet,
+  fetchGroups,
+  fetchKeeperFeed,
+  fetchKeeperMarkets,
+  fetchMarket,
+  fetchMidpoints,
+  fetchPolymarketTitles,
+  fetchWallet,
+  findMirrorOnChain,
+  isRateLimited,
+  type FeedEntry,
+  type GroupRow,
+  type MarketRow,
+  type PmTitle,
+  type WalletSnapshot,
+} from "./chain";
+import { gapPts } from "./format";
+import type { Mirror } from "./memo";
+import { marketState } from "./pmMath";
+import { lookupMirror } from "./registry";
+
+export type MarketStatus = "opening" | "aligning" | "tracking" | "waiting" | "settled" | "manual";
+
+export interface MarketView {
+  pubkey: string;
+  account: MarketAccount;
+  name: string;
+  label: string;
+  mirror: Mirror | null;
+  group: string | null;
+  endTs: number;
+  /** Pool YES price (reserves rescaled to now). */
+  pool: number;
+  /** Polymarket YES midpoint, null when unavailable. */
+  pm: number | null;
+  /** Pool minus Polymarket, in points. */
+  gap: number | null;
+  status: MarketStatus;
+  winner: "yes" | "no" | null;
+  tradable: boolean;
+}
+
+export interface GroupView {
+  pubkey: string;
+  name: string;
+  legs: MarketView[];
+  poolSum: number;
+  pmSum: number | null;
+  status: MarketStatus;
+  endTs: number;
+}
+
+export type Phase = "checking" | "blocked" | "no-keeper" | "loading" | "ready";
+
+const RANK: Record<MarketStatus, number> = { tracking: 0, aligning: 0, opening: 0, manual: 1, waiting: 2, settled: 3 };
+
+const TITLES_KEY = "pricekeeper.titles.v1";
+
+function loadTitles(): Map<string, PmTitle> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(TITLES_KEY) ?? "[]");
+    return new Map(Array.isArray(raw) ? (raw as [string, PmTitle][]) : []);
+  } catch {
+    return new Map();
+  }
+}
+
+function view(row: MarketRow, mids: Map<string, number>, titles: Map<string, PmTitle>, now: number): MarketView {
+  const mirror = lookupMirror(row.pubkey);
+  const st = marketState(row.account, now);
+  const endTs = row.account.endTs.toNumber();
+  const pm = mirror ? (mids.get(mirror.pm.token) ?? null) : null;
+  let status: MarketStatus = "tracking";
+  if (row.account.resolved) status = "settled";
+  else if (mirror?.status === "manual") status = "manual";
+  else if (now >= endTs || mirror?.status === "settled") status = "waiting";
+  else if (mirror?.status === "opening") status = "opening";
+  else if (mirror?.status === "aligning") status = "aligning";
+  return {
+    pubkey: row.pubkey,
+    account: row.account,
+    name: (mirror && titles.get(mirror.pm.slug)?.question) || row.name,
+    label: mirror?.label ?? "",
+    mirror,
+    group: row.group ?? mirror?.g ?? null,
+    endTs,
+    pool: st.price,
+    pm,
+    gap: status === "settled" ? null : gapPts(st.price, pm),
+    status,
+    winner: st.winner,
+    tradable: !row.account.resolved && now < endTs,
+  };
+}
+
+/** The Polymarket event title when every leg belongs to the same event. */
+function groupTitle(legs: MarketView[], titles: Map<string, PmTitle>): string | null {
+  const events = new Set(legs.map((l) => (l.mirror ? titles.get(l.mirror.pm.slug)?.event : null) ?? null));
+  const [only] = [...events];
+  return events.size === 1 && only ? only : null;
+}
+
+function groupStatus(legs: MarketView[], g: GroupRow | undefined): MarketStatus {
+  if (g?.account.resolved || (legs.length > 0 && legs.every((l) => l.status === "settled"))) return "settled";
+  if (legs.some((l) => l.status === "manual")) return "manual";
+  if (legs.some((l) => l.status === "waiting")) return "waiting";
+  if (legs.some((l) => l.status === "opening")) return "opening";
+  if (legs.some((l) => l.status === "aligning")) return "aligning";
+  return "tracking";
+}
+
+export function useAppData(owner: PublicKey | null) {
+  const keeper = CONFIG.keeperWallet;
+  const [phase, setPhase] = useState<Phase>(CONFIG.errors.length ? "blocked" : "checking");
+  const [blockedReason, setBlockedReason] = useState<string | null>(CONFIG.errors[0] ?? null);
+  const [rows, setRows] = useState<MarketRow[]>([]);
+  const [groups, setGroups] = useState<GroupRow[]>([]);
+  const [mids, setMids] = useState<Map<string, number>>(new Map());
+  const [pmStatus, setPmStatus] = useState<"idle" | "ok" | "unavailable">("idle");
+  const [feed, setFeed] = useState<FeedEntry[]>([]);
+  const [feedLoaded, setFeedLoaded] = useState(false);
+  const [wallet, setWallet] = useState<WalletSnapshot | null>(null);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [rateLimited, setRateLimited] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mirrorTick, setMirrorTick] = useState(0);
+  const [titles, setTitles] = useState<Map<string, PmTitle>>(loadTitles);
+  const titlesRef = useRef(titles);
+  titlesRef.current = titles;
+  const titleTried = useRef(new Map<string, number>());
+  const [now, setNow] = useState(() => Date.now() / 1000);
+
+  const ownerRef = useRef(owner);
+  ownerRef.current = owner;
+  const rowsRef = useRef<MarketRow[]>([]);
+  rowsRef.current = rows;
+  const devnetOk = useRef(false);
+  const missTimes = useRef(new Map<string, number>());
+
+  // Re-render the clock-dependent bits (time left, ended) every 30 s.
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now() / 1000), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const tick = useCallback(async (): Promise<boolean> => {
+    let limited = false;
+    let lastErr: string | null = null;
+    const attempt = async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
+      try {
+        return await fn();
+      } catch (e) {
+        if (isRateLimited(e)) limited = true;
+        else lastErr = e instanceof Error ? e.message : String(e);
+        return undefined;
+      }
+    };
+
+    if (!devnetOk.current) {
+      const ok = await attempt(checkDevnet);
+      if (ok === false) {
+        setPhase("blocked");
+        setBlockedReason("Refusing to run: the configured RPC is not Solana devnet.");
+        return false;
+      }
+      if (ok !== true) {
+        setRateLimited(limited);
+        setError(lastErr);
+        return limited;
+      }
+      devnetOk.current = true;
+    }
+
+    if (!keeper) {
+      setPhase("no-keeper");
+      const o = ownerRef.current;
+      if (o) {
+        const w = await attempt(() => fetchWallet(o, []));
+        if (w) setWallet(w);
+      }
+      setUpdatedAt(Date.now());
+      setRateLimited(limited);
+      setError(lastErr);
+      return limited;
+    }
+
+    const marketRows = await attempt(() => fetchKeeperMarkets(keeper));
+    const current = marketRows ?? rowsRef.current;
+    if (marketRows) setRows(marketRows);
+
+    const groupKeys = [...new Set(current.map((r) => r.group).filter((g): g is string => !!g))];
+    const pmTokens = current
+      .map((r) => lookupMirror(r.pubkey)?.pm.token)
+      .filter((t): t is string => !!t);
+
+    // Polymarket is another host: fetch it alongside the chain reads.
+    const pmPromise = pmTokens.length
+      ? fetchMidpoints(pmTokens).then(
+          (m) => {
+            setMids(m);
+            setPmStatus("ok");
+          },
+          () => setPmStatus("unavailable"),
+        )
+      : Promise.resolve();
+
+    // Questions for new slugs: once each (cached), retried after 10 min if missing.
+    const slugs = current
+      .map((r) => lookupMirror(r.pubkey)?.pm.slug)
+      .filter((s): s is string => !!s && !titlesRef.current.has(s))
+      .filter((s) => Date.now() - (titleTried.current.get(s) ?? 0) > 10 * 60_000);
+    const titlePromise = slugs.length
+      ? fetchPolymarketTitles(slugs).then(
+          (found) => {
+            slugs.forEach((s) => titleTried.current.set(s, Date.now()));
+            if (!found.size) return;
+            setTitles((prev) => {
+              const next = new Map([...prev, ...found]);
+              try {
+                localStorage.setItem(TITLES_KEY, JSON.stringify([...next].slice(-200)));
+              } catch {
+                // storage blocked: memory only
+              }
+              return next;
+            });
+          },
+          () => slugs.forEach((s) => titleTried.current.set(s, Date.now())),
+        )
+      : Promise.resolve();
+
+    const g = await attempt(() => fetchGroups(groupKeys));
+    if (g) setGroups(g);
+
+    const f = await attempt(() => fetchKeeperFeed(keeper));
+    if (f) {
+      setFeed(f);
+      setFeedLoaded(true);
+    }
+
+    // Markets newer than the registry snapshot: read their mirror memo (1 per refresh).
+    const unmapped = current.filter((r) => {
+      if (lookupMirror(r.pubkey)) return false;
+      const missAt = missTimes.current.get(r.pubkey);
+      return !missAt || Date.now() - missAt > 5 * 60_000;
+    });
+    let found = false;
+    for (const r of unmapped.slice(0, 1)) {
+      const m = await attempt(() => findMirrorOnChain(r.pubkey));
+      if (m) found = true;
+      else if (m === null) missTimes.current.set(r.pubkey, Date.now());
+    }
+    if (found) setMirrorTick((n) => n + 1);
+
+    const o = ownerRef.current;
+    if (o) {
+      const w = await attempt(() => fetchWallet(o, current));
+      if (w) setWallet(w);
+    }
+
+    await pmPromise;
+    await titlePromise;
+    if (marketRows) setPhase("ready");
+    else setPhase((p) => (p === "ready" ? p : "loading"));
+    setUpdatedAt(Date.now());
+    setNow(Date.now() / 1000);
+    setRateLimited(limited);
+    setError(lastErr);
+    return limited;
+  }, [keeper]);
+
+  // The poll loop.
+  useEffect(() => {
+    if (CONFIG.errors.length) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let running = false;
+    let delay = POLL_MS;
+    let lastRun = 0;
+
+    const loop = async () => {
+      timer = null;
+      if (stopped || document.visibilityState === "hidden") return;
+      running = true;
+      lastRun = Date.now();
+      const limited = await tick();
+      running = false;
+      delay = limited ? Math.min(delay * 2, POLL_MAX_MS) : POLL_MS;
+      if (!stopped) timer = setTimeout(loop, delay);
+    };
+    const onVisible = () => {
+      if (document.visibilityState !== "visible" || timer || running || stopped) return;
+      timer = setTimeout(loop, Math.max(0, lastRun + delay - Date.now()));
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    loop();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [tick]);
+
+  /** After a trade: re-read one market and the wallet (user-triggered, 2 calls). */
+  const refreshAfterTrade = useCallback(async (pubkey: string) => {
+    try {
+      const acc = await fetchMarket(pubkey);
+      if (acc) setRows((rs) => rs.map((r) => (r.pubkey === pubkey ? { ...r, account: acc } : r)));
+      const o = ownerRef.current;
+      if (o) setWallet(await fetchWallet(o, rowsRef.current));
+      setNow(Date.now() / 1000);
+    } catch (e) {
+      if (!isRateLimited(e)) setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  const derived = useMemo(() => {
+    void mirrorTick;
+    const markets = rows.map((r) => view(r, mids, titles, now));
+    const byKey = new Map(markets.map((m) => [m.pubkey, m]));
+    const groupByKey = new Map(groups.map((g) => [g.pubkey, g]));
+    const grouped = new Map<string, MarketView[]>();
+    const singles: MarketView[] = [];
+    for (const m of markets) {
+      if (m.group) grouped.set(m.group, [...(grouped.get(m.group) ?? []), m]);
+      else singles.push(m);
+    }
+    const groupViews: GroupView[] = [...grouped.entries()].map(([key, legs]) => {
+      const g = groupByKey.get(key);
+      const order = g ? g.account.legs.map((l) => l.toBase58()) : [];
+      legs.sort((a, b) => {
+        const ia = order.indexOf(a.pubkey);
+        const ib = order.indexOf(b.pubkey);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+      });
+      const pmSum = legs.every((l) => l.pm != null) ? legs.reduce((s, l) => s + (l.pm ?? 0), 0) : null;
+      return {
+        pubkey: key,
+        name: groupTitle(legs, titles) ?? g?.name ?? legs[0]?.name ?? "Group",
+        legs,
+        poolSum: legs.reduce((s, l) => s + l.pool, 0),
+        pmSum,
+        status: groupStatus(legs, g),
+        endTs: g ? g.account.endTs.toNumber() : Math.max(...legs.map((l) => l.endTs)),
+      };
+    });
+    const byRank = (a: { status: MarketStatus; endTs: number }, b: { status: MarketStatus; endTs: number }) =>
+      RANK[a.status] - RANK[b.status] || a.endTs - b.endTs;
+    singles.sort(byRank);
+    groupViews.sort(byRank);
+    return { markets, byKey, singles, groups: groupViews };
+  }, [rows, groups, mids, titles, now, mirrorTick]);
+
+  return {
+    phase,
+    blockedReason,
+    keeper,
+    ...derived,
+    pmStatus,
+    feed,
+    feedLoaded,
+    wallet,
+    updatedAt,
+    rateLimited,
+    error,
+    now,
+    refreshAfterTrade,
+  };
+}
+
+export type AppData = ReturnType<typeof useAppData>;

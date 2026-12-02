@@ -14,21 +14,40 @@ const require = createRequire(import.meta.url);
 const sdk: typeof import("@pm-amm/sdk") = require("@pm-amm/sdk");
 const anchor: typeof import("@anchor-lang/core") = require("@anchor-lang/core");
 export const {decodeName}=sdk;
+function providerReason(error:unknown,endpoint:string) {
+  const host=new URL(endpoint).host;
+  const status=message(error).match(/\b(HTTP \d{3}|RPC -?\d+)\b/i)?.[1];
+  return status ? host+" "+status : host;
+}
 export const log = (event: string, fields: Record<string, unknown> = {}) =>
-  console.log(JSON.stringify({ time: new Date().toISOString(), event, ...fields },(_,v)=>
-    typeof v==="string" ? v.replace(/((?:https?|wss?):\/\/[^\s?"'<>]+)\?[^\s"'<>]*/gi,"$1") : v));
+  console.log(JSON.stringify({ time: new Date().toISOString(), event, ...fields },(key,v)=>{
+    if (typeof v!=="string") return v;
+    if ((key==="reason" || key==="error") && /(?:https?|wss?):\/\/|(?:^|\s)\/\S|(?:api[-_]?key|access_token)=/i.test(v)) {
+      const host=v.match(/(?:https?|wss?):\/\/([^\s/?#@]+)/i)?.[1];
+      const status=v.match(/\b(?:HTTP \d{3}|RPC -?\d+)\b/i)?.[0];
+      return [host,status].filter(Boolean).join(" ") || "provider error";
+    }
+    return v.replace(/((?:https?|wss?):\/\/[^\s?"'<>]+)\?[^\s"'<>]*/gi,"$1");
+  }));
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
   const limit=AbortSignal.timeout(20_000);
-  const response=await fetch(input,{...init,signal:init?.signal ? AbortSignal.any([init.signal,limit]) : limit});
-  if (response.ok && typeof init?.body==="string") {
-    const request=JSON.parse(init.body);
-    if (request.method==="sendTransaction") {
-      const reply=await response.clone().json();
-      // web3.js drops the RPC code when constructing SendTransactionError.
-      if (reply.id===request.id && reply.error?.code===-32002) throw new SolanaJSONRPCError(reply.error);
-    }
+  const host=new URL(input instanceof Request ? input.url : input.toString()).host;
+  let response:Response;
+  try { response=await fetch(input,{...init,redirect:"error",signal:init?.signal ? AbortSignal.any([init.signal,limit]) : limit}); }
+  catch { throw new Error(host); }
+  if (!response.ok) throw new Error(host+" HTTP "+response.status);
+  const reply=await response.clone().json().catch(()=>{throw new Error(host+" HTTP "+response.status);});
+  const error=(Array.isArray(reply) ? reply.find(item=>item?.error) : reply)?.error;
+  if (error) {
+    const code=Number.isSafeInteger(error.code) ? error.code : undefined;
+    const request=typeof init?.body==="string" ? JSON.parse(init.body) : undefined;
+    const rejection=request?.method==="sendTransaction" && request.id===reply.id &&
+      (code===-32002 || (Array.isArray(error.data?.logs) && error.data.logs.length>0));
+    const reason=host+(code===undefined ? " HTTP "+response.status : " RPC "+code);
+    if (rejection) throw new SolanaJSONRPCError({code:-32002,message:reason});
+    throw new Error(reason);
   }
   return response;
 }
@@ -41,6 +60,7 @@ interface Account { exposure: number; alignedSpend: number; confirmedSlot?: numb
   deposit_infeasible?:{price:number;outside:boolean} }
 type Journal = { wallet: string; program: string; accounts: Record<string,Account>; faucet?:{lastClaim:number;nextClaim:number} };
 interface SendOptions {
+  keepCash?:number;
   createsMarket?:boolean; mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number;
   followupPrice?:()=>number|undefined;
   prepareDepositMemo?:()=>Promise<Action>;
@@ -73,10 +93,15 @@ export class Chain {
   onUnlock?:(m:string)=>void;
   onFinished?:(m:string,slot:number,landed:boolean)=>void;
   onBalances?:(m:string,b:{yes:number;no:number;usdc:number},minSlot:number)=>void;
+  onMarket?:(m:string,pool:MarketAccount,slot:number)=>void;
   private key: Keypair;
   private file: string;
   private state: Journal;
   private writes = Promise.resolve();
+  private active=new Set<Promise<unknown>>();
+  private solRequest=0;
+  private solFailure=0;
+  private solApplied=0;
   private extraSenders:Connection[]=[];
   constructor(c: Config, key: Keypair, file = join(root, "keeper", ".keeper-state.json")) {
     this.c = c; this.key = key; this.signer = key.publicKey; this.file = file;
@@ -100,7 +125,7 @@ export class Chain {
             const sender=new Connection(endpoint,{fetch:rpcFetch,disableRetryOnRateLimit:true});
             if (await sender.getGenesisHash()!==expected) throw new Error();
             this.extraSenders.push(sender);
-          } catch { log("send_endpoint_dropped",{host,reason:"devnet endpoint verification failed"}); }
+          } catch (error) { log("send_endpoint_dropped",{host,reason:host ? providerReason(error,endpoint) : "invalid endpoint"}); }
         }));
       }
     }
@@ -110,17 +135,26 @@ export class Chain {
       this.state = state;
     } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
   }
-  private update(change:(state:Journal)=>Journal) {
+  private async watch<T>(work:Promise<T>) {
+    this.active.add(work);
+    try { return await work; } finally { this.active.delete(work); }
+  }
+  async drain() {
+    this.stopping=true;
+    while (this.active.size) await Promise.allSettled([...this.active]);
+    await this.writes;
+  }
+  private update(change:(state:Journal)=>Journal|Promise<Journal>) {
     const write = this.writes.then(async()=>{
-      const next = change(this.state);
+      const next = await change(this.state);
       if (!this.c.dry) await atomicJson(this.file,next);
       this.state = next;
     });
     this.writes = write.catch(()=>{});
     return write;
   }
-  private save(m: string, update: (current: Account | undefined)=>Account) {
-    return this.update(s=>({...s,accounts:{...s.accounts,[m]:update(s.accounts[m])}}));
+  private save(m: string, update: (current: Account | undefined)=>Account|Promise<Account>) {
+    return this.update(async s=>({...s,accounts:{...s.accounts,[m]:await update(s.accounts[m])}}));
   }
   private async recoverExposure(m:string) {
     if (this.state.accounts[m]) return;
@@ -157,7 +191,7 @@ export class Chain {
       settled=pending;
       return {...rest,exposure: Math.max(0,a.exposure + (success ? p.cost : 0)),
         alignedSpend:a.alignedSpend + (success ? p.align : 0),
-        ...(!expired && slot!==undefined && (p.fast || this.onFinished) ? {landedSignature:p.signature} : {}),
+        ...(!expired && slot!==undefined ? {landedSignature:p.signature} : {}),
         ...(success && p.status ? {status:p.status} : {}),
         ...(slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
     });
@@ -170,6 +204,10 @@ export class Chain {
   }
   // Reconcile before reading positions or making a new decision, including after a crash.
   async ready(m: string, recoverExposure=false) {
+    if (this.stopping) throw new Error("Keeper stopping");
+    return this.watch(this.reconcile(m,recoverExposure));
+  }
+  private async reconcile(m:string,recoverExposure:boolean) {
     if (this.sending.has(m)) throw new Error("Market transaction in flight");
     if (recoverExposure) await this.recoverExposure(m);
     const p = this.state.accounts[m]?.pending;
@@ -206,9 +244,10 @@ export class Chain {
     await this.finish(m,p,!s.err,s.slot);
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options:SendOptions = {}) {
+    if (this.stopping) throw new Error("Keeper stopping");
     if (this.sending.has(memo.m)) throw new Error("Market transaction in flight");
     this.sending.add(memo.m);
-    try { return await this.submit(memo,ixs,options); }
+    try { return await this.watch(this.submit(memo,ixs,options)); }
     finally { this.sending.delete(memo.m); this.onUnlock?.(memo.m); }
   }
   private async submit(memo:Action|StatusMemo,ixs:TransactionInstruction[],options:SendOptions) {
@@ -229,7 +268,8 @@ export class Chain {
         try { await this.refreshSol(); } catch (e) { log("sol_balance_error",{reason:message(e)}); }
       }
       if (!this.canSpend && (opens || (options.cost ?? 0)>0)) throw new Error("SOL balance too low or unavailable for spending");
-      const latest = this.c.dry ? undefined : options.fast?.hash ?? await this.rpc.getLatestBlockhashAndContext("confirmed");
+      const latest = this.c.dry ? undefined : options.fast?.hash ?? await this.rpc.getLatestBlockhashAndContext({
+        commitment:"confirmed",minContextSlot:this.confirmationSlot(m)});
       const swap=await options.prepareSwap?.();
       if (swap) { memo=swap.memo; ixs=swap.ixs; }
       if (options.prepareDepositMemo) memo=await options.prepareDepositMemo();
@@ -249,7 +289,7 @@ export class Chain {
       tx.sign(this.key);
       const bytes = tx.serialize();
       const signature = anchor.utils.bytes.bs58.encode(tx.signature!);
-      if (options.fast && signature===a.landedSignature) throw new Error("Waiting for fresh signing blockhash");
+      if (signature===original?.landedSignature) throw new Error("Waiting for fresh signing blockhash");
       const depositPrice=options.followupPrice?.();
       if (depositPrice!==undefined) {
         if (await this.depositBlocked(m,depositPrice)) return;
@@ -270,10 +310,11 @@ export class Chain {
       }
       const pending = {signature, slot:latest.context.slot, lastValidBlockHeight:b.lastValidBlockHeight, cost, align,fast:options.fast?.timing,
         expectedDeposit:options.expectedDeposit,kind:memo.k,status:memo.k==="status"?memo.status:undefined};
-      await this.save(m,current=>{
+      await this.save(m,async current=>{
         if (current !== original) throw new Error("Market journal changed during decision");
-        if (options.fast && cost>options.fast.availableCash()) throw new Error("Cached free balance exhausted");
-        const reserved={...a,pending};
+        if (cost>0 && cost+(options.keepCash ?? 0)>(options.fast ? options.fast.availableCash() : await this.freeCash()))
+          throw new Error("Wallet cash exhausted");
+        const reserved={...(current ?? a),pending};
         if (depositPrice!==undefined) delete reserved.deposit_infeasible;
         return reserved;
       });
@@ -291,9 +332,10 @@ export class Chain {
         const sendOptions={skipPreflight:true,maxRetries:2};
         const submission=this.rpc.sendRawTransaction(bytes,sendOptions);
         for (const sender of this.extraSenders) {
-          void sender.sendRawTransaction(bytes,sendOptions).catch(()=>{
-            log("extra_send_error",{m,signature,host:new URL(sender.rpcEndpoint).host});
-          });
+          void this.watch(sender.sendRawTransaction(bytes,sendOptions).catch(error=>{
+            log("extra_send_error",{m,signature,host:new URL(sender.rpcEndpoint).host,
+              reason:providerReason(error,sender.rpcEndpoint)});
+          }));
         }
         const recorded=this.save(m,current=>current?.pending?.signature===signature ?
           {...current,pending:{...current.pending,fast}} : current!);
@@ -313,11 +355,11 @@ export class Chain {
               if (!reply) break;
               const s = reply.value[0];
               if (s && ["confirmed","finalized"].includes(s.confirmationStatus ?? "")) { confirmed=s; break; }
-            } catch (e) { log("confirmation_rpc_error",{signature,reason:message(e)}); }
+            } catch (e) { log("confirmation_rpc_error",{signature,reason:providerReason(e,this.c.rpc)}); }
             try {
               const height = await Promise.race([timeout,this.rpc.getBlockHeight("confirmed")]);
               if (height === null || height > b.lastValidBlockHeight) break;
-            } catch (e) { log("confirmation_rpc_error",{signature,reason:message(e)}); }
+            } catch (e) { log("confirmation_rpc_error",{signature,reason:providerReason(e,this.c.rpc)}); }
             await sleep(Math.min(delay,Math.max(0,deadline-Date.now())));
             delay = Math.min(delay*2,4000);
           }
@@ -359,9 +401,12 @@ export class Chain {
   }
   async market(key: PublicKey) {
     const slot=this.confirmationSlot(key.toBase58());
-    const a = slot ? await this.pinned<MarketAccount>("market",key,slot) : await this.client.fetchMarket(key);
+    const reply=this.onMarket ? await this.rpc.getAccountInfoAndContext(key,{commitment:"confirmed",minContextSlot:slot}) : undefined;
+    const a = reply ? this.decode<MarketAccount>("market",reply.value) :
+      slot ? await this.pinned<MarketAccount>("market",key,slot) : await this.client.fetchMarket(key);
     if (a && (!a.authority.equals(this.signer) || !a.collateralMint.equals(this.client.collateralMint)))
       throw new Error("Market authority or collateral mismatch");
+    if (a && reply) this.onMarket?.(key.toBase58(),a,reply.context.slot);
     return a;
   }
   async fundingSnapshot(keys:PublicKey[],destination:PublicKey) {
@@ -385,8 +430,8 @@ export class Chain {
     if (this.onBalances) minContextSlot=Math.max(minContextSlot ?? 0,this.walletSlot());
     const mints = [this.client.yesMint(m), this.client.noMint(m), this.client.collateralMint];
     const atas = mints.map(mint => getAssociatedTokenAddressSync(mint,this.signer));
-    const infos = await this.rpc.getMultipleAccountsInfo(atas,{commitment:"confirmed",minContextSlot});
-    const [yes,no,usdc] = infos.map((info,i) => {
+    const reply = await this.rpc.getMultipleAccountsInfoAndContext(atas,{commitment:"confirmed",minContextSlot});
+    const [yes,no,usdc] = reply.value.map((info,i) => {
       if (!info) return 0;
       const a = unpackAccount(atas[i],info);
       if (!a.mint.equals(mints[i]) || !a.owner.equals(this.signer) || a.amount > BigInt(Number.MAX_SAFE_INTEGER))
@@ -394,7 +439,7 @@ export class Chain {
       return Number(a.amount);
     });
     const balances={yes,no,usdc};
-    this.onBalances?.(m.toBase58(),balances,minContextSlot ?? 0);
+    this.onBalances?.(m.toBase58(),balances,reply.context.slot);
     return balances;
   }
   async freeCash() {
@@ -410,14 +455,17 @@ export class Chain {
   }
   async refreshSol(report=false) {
     const minContextSlot=this.walletSlot();
-    this.canSpend=false;
-    let lamports;
-    try { lamports=await this.rpc.getBalance(this.signer,{commitment:"confirmed",minContextSlot}); }
-    catch (error) { this.canSpend=false;this.solAt=0;throw error; }
-    if (minContextSlot>=this.solSlot) {
-      this.solSlot=minContextSlot;this.solAt=Date.now();this.canSpend=lamports>=0.1*LAMPORTS_PER_SOL;
+    const request=++this.solRequest;
+    let reply;
+    try { reply=await this.rpc.getBalanceAndContext(this.signer,{commitment:"confirmed",minContextSlot}); }
+    catch (error) {
+      if (request===this.solRequest) {this.canSpend=false;this.solAt=0;this.solFailure=request;}
+      throw error;
     }
-    if (report && lamports<0.3*LAMPORTS_PER_SOL) log("low_sol",{sol:lamports/LAMPORTS_PER_SOL});
+    if ((reply.context.slot>this.solSlot || (reply.context.slot===this.solSlot && request>=this.solApplied)) && request>this.solFailure) {
+      this.solApplied=request;this.solSlot=reply.context.slot;this.solAt=Date.now();this.canSpend=reply.value>=0.1*LAMPORTS_PER_SOL;
+      if (report && reply.value<0.3*LAMPORTS_PER_SOL) log("low_sol",{sol:reply.value/LAMPORTS_PER_SOL});
+    }
     return this.canSpend;
   }
   async claimFaucet(lowSol=false) {
@@ -437,7 +485,7 @@ export class Chain {
       const at=/^\d+$/.test(retry) ? Date.now()+Number(retry)*1000 : Date.parse(retry);
       if (Number.isFinite(at) && at>nextClaim) await this.update(s=>({...s,faucet:{lastClaim,nextClaim:at}}));
     }
-    log("faucet_result",{status:response.status,result:await response.text(),nextClaim:this.state.faucet?.nextClaim});
+    log("faucet_result",{host:"pm-amm-devnet.vercel.app",status:response.status,result:response.ok ? await response.text() : undefined,nextClaim:this.state.faucet?.nextClaim});
   }
   atas(m: PublicKey, dao = false) {
     const pairs = [this.client.yesMint(m),this.client.noMint(m),this.client.collateralMint].map(mint => ({mint,owner:this.signer}));

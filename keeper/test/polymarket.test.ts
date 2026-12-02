@@ -128,7 +128,7 @@ test("PONG observes quiet WS books but cannot postpone or repeat the half-window
   t.mock.timers.tick(1); ws.emit("message",Buffer.from("PONG"),false);
   assert.equal((await pm.usable("101")).mid,.60); assert.equal((await pm.usable("101")).mid,.60);
   assert.equal((await pm.usable("102")).mid,.59); assert.equal(reads,1);
-  t.mock.timers.tick(60000); fail=true; await assert.rejects(pm.usable("101"),/REST unavailable/);
+  t.mock.timers.tick(60000); fail=true; await assert.rejects(pm.usable("101"),{message:"clob.polymarket.com"});
   ws.emit("message",Buffer.from("PONG"),false); t.mock.timers.tick(59999);
   await assert.rejects(pm.usable("101"),/next REST book check/); assert.equal(reads,2);
   t.mock.timers.tick(1); fail=false; assert.equal((await pm.usable("101")).mid,.60); assert.equal(reads,3);

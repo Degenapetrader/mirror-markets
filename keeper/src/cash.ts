@@ -65,7 +65,7 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
       const memo=await check();
       const ix=await ch.client.ix.depositLiquidity({signer:ch.signer,market,amount});
       submitting=true;
-      await ch.send(memo,[ix],{cost:amount,expectedDeposit:least+amount,followupPrice:()=>price,validUntil,prepareDepositMemo:async()=>{
+      await ch.send(memo,[ix],{cost:amount,keepCash:c.reserve,expectedDeposit:least+amount,followupPrice:()=>price,validUntil,prepareDepositMemo:async()=>{
         if (await ch.freeCash()-c.reserve<amount*tied.length) throw new Error("Top-up reserve unavailable");
         return check();
       }});

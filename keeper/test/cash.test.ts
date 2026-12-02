@@ -81,6 +81,7 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
     assert.equal(prepared.ref,i<2?.55:.5);
     assert.equal(prepared.why,i<2?"top up liquidity, normalized target 0.5000":"top up liquidity");
     assert.equal(opts!.expectedDeposit,totals[i]+amount);
+    assert.equal(opts!.keepCash,c.reserve);
     actions.push(slugs[i]);totals[i]+=amount;exposure[i]+=amount;cash-=amount;return 55;
   };
   await topUp(ch,pm,registry); assert.deepEqual(actions,[daily]);assert.equal(totals[4],120e6);

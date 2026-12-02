@@ -35,7 +35,6 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     await ch.ready(key.toBase58(),true);
     const a = await ch.market(key);
     if (!a) throw new Error("Missing pm-AMM market");
-    fast?.pool(key.toBase58(),a);
     return a;
   }
   async function source(e: Entry) {
@@ -96,7 +95,6 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
   async function trade(e: Entry, m: MarketAccount, price: Price, aligning: boolean, sum?: number,
       groupRef?:()=>Promise<{price:Price;rawRef:number;rawSum:number;oldest:number;recheck:()=>Promise<void>;sum?:number;market?:MarketAccount}>,correction=false) {
     const key=new PublicKey(e.m);
-    if (!aligning && !correction && fast?.recent(e.m)) return false;
     const preview=await sized(e,m,price.mid,aligning,correction,sum);
     if (!preview.trade) { log("skip",{m:e.m,reason:preview.reason,ref:price.mid,pool:marketState(m).price}); return false; }
     const prepareSwap=async()=>{
@@ -343,12 +341,18 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
 async function run() {
   const c = config(), ch = new Chain(c,await loadWallet(c.keypair)), pm = new Polymarket(c);
   const registry = new Registry(c.registry,c.dry,async memo=>{await ch.ready(memo.m); await ch.send(memo,[]);});
-  const fast=c.fast ? new FastPath(ch,pm,registry) : undefined;
+  const fast=c.fast && c.wsAllowed ? new FastPath(ch,pm,registry) : undefined;
+  if (c.fast && !c.wsAllowed) log("fast_disabled",{host:new URL(c.ws).host,reason:"WS host differs from RPC and public devnet"});
   const signal = new AbortController();
   const signer = ch.signer;
   // A local IPC name is exclusive and released by the OS when the owner exits.
   const writer = createServer(socket=>socket.destroy());
-  const stop = () => { ch.stopping = true; signal.abort(); fast?.close(); pm.close(); };
+  let deadline:NodeJS.Timeout;
+  const stop = () => {
+    if (ch.stopping) return;
+    deadline=setTimeout(()=>process.exit(1),30_000);
+    ch.stopping = true; signal.abort(); fast?.close(); pm.close();
+  };
   process.once("SIGINT",stop); process.once("SIGTERM",stop);
   try {
     if (!c.dry) {
@@ -357,7 +361,7 @@ async function run() {
         process.platform === "linux" ? "\0"+name : join(root,"keeper","."+name+".sock");
       await new Promise<void>((ok,fail)=>{ writer.once("error",fail); writer.listen(address,ok); });
     }
-    await ch.load(c.fast); await registry.load();
+    await ch.load(!!fast); await registry.load();
     if (!c.dry) {
       const path = join(root,"shared","config.json");
       let publicConfig: Record<string,unknown> = {};
@@ -366,6 +370,7 @@ async function run() {
       if (!publicConfig.keeperWallet) await atomicJson(path,{...publicConfig,keeperWallet:signer.toBase58()});
     }
     log("started",{wallet:signer.toBase58(),dryRun:c.dry});
+    if (ch.stopping) return;
     fast?.start();
     while (!ch.stopping) {
       const start = Date.now();
@@ -384,7 +389,7 @@ async function run() {
       if (!ch.stopping) await sleep(Math.max(0,c.loopSecs*1000-(Date.now()-start)),undefined,{signal:signal.signal})
         .catch(e=>{ if (!signal.signal.aborted) throw e; });
     }
-  } finally { stop(); if (writer.listening) writer.close(); process.off("SIGINT",stop); process.off("SIGTERM",stop); }
+  } finally { stop(); await ch.drain(); clearTimeout(deadline!); if (writer.listening) writer.close(); process.off("SIGINT",stop); process.off("SIGTERM",stop); }
 }
 export function fatal(event: string, error: unknown) {
   log(event,{reason:message(error)});

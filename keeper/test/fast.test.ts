@@ -26,19 +26,25 @@ test("WS endpoint follows verified devnet host rules and URL queries are redacte
   const rpc="https://devnet.example.net/rpc?api-key=privateTestValue";
   assert.equal(config({RPC_URL:rpc}).ws,rpc.replace("https:","wss:"));
   assert.equal(config({}).fast,true);assert.equal(config({FAST_PATH:"false"}).fast,false);
-  assert.doesNotThrow(()=>config({RPC_URL:rpc,WS_URL:"wss://other-devnet.example.net/ws"}));
-  for (const WS_URL of ["wss://mainnet.example.net/devnet","https://devnet.example.net","ws://devnet.example.net",
-    "wss://api.devnet.solana.com.evil.example","wss://name:pass@devnet.example.net"])
+  assert.equal(config({RPC_URL:rpc,WS_URL:"wss://api.devnet.solana.com"}).wsAllowed,true);
+  for (const WS_URL of ["wss://other-devnet.example.net/ws","wss://mainnet.example.net/devnet","wss://api.devnet.solana.com.evil.example"])
+    assert.equal(config({RPC_URL:rpc,WS_URL}).wsAllowed,false);
+  for (const WS_URL of ["https://devnet.example.net","ws://devnet.example.net","wss://name:pass@devnet.example.net"])
     assert.throws(()=>config({RPC_URL:rpc,WS_URL}),/WS_URL/);
   assert.throws(()=>config({FAST_PATH:"yes"}),/FAST_PATH/);
   const rows:string[]=[];
   t.mock.method(console,"log",(s:string)=>rows.push(s));
   log("fast_skip",{m:"test",reason:"RPC "+rpc+" WS "+rpc.replace("https:","wss:")});
   assert.doesNotMatch(rows[0],/api-key|privateTestValue/);
+  log("fast_skip",{m:"test",reason:"HTTP 403 /secret/private?api-key=privateTestValue echoed api-key=privateTestValue"});
+  assert.equal(JSON.parse(rows.at(-1)!).reason,"HTTP 403");
+  const denied=config({RPC_URL:rpc,WS_URL:"wss://other-devnet.example.net/ws"});
+  const off=new FastPath(new Chain(denied,Keypair.generate()),new Polymarket(denied),new Registry("",true));
+  off.start();assert.equal(off["socket"],undefined);assert.equal(JSON.parse(rows.at(-1)!).event,"fast_disabled");
   const c=config({}),ch=new Chain(c,Keypair.generate());
   assert.throws(()=>new FastPath(ch,new Polymarket(c),new Registry("",true)).start(),/genesis/);
 });
-for (const outcome of ["confirmed","expired"] as const) test("processed push, shared lock, "+outcome+" reconciliation and loop fallback",async t=>{
+for (const outcome of ["confirmed","expired"] as const) test("confirmed push, shared lock, "+outcome+" reconciliation and independent slow decisions",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-push-")),file=join(dir,"journal.json");
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({}),ch=new Chain(c,Keypair.generate(),file),pm=new Polymarket(c),r=new Registry("",true);
@@ -57,9 +63,9 @@ for (const outcome of ["confirmed","expired"] as const) test("processed push, sh
   t.mock.method(WebSocket.prototype,"terminate",function(this:WebSocket){this.emit("close");});
   let blockhash=Keypair.generate().publicKey.toBase58(), finished=false, balanceReads=0;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:90},value:{blockhash,lastValidBlockHeight:200}});
-  ch.rpc.getBalance=async()=>1e9;
+  ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:200},value:[finished && outcome==="confirmed" ?
-    {confirmationStatus:"confirmed",slot:101,confirmations:1,err:null} : null]});
+    {confirmationStatus:"confirmed",slot:(ch.account(m).pending?.fast?.triggerSlot ?? 100)+1,confirmations:1,err:null} : null]});
   ch.rpc.getEpochInfo=async()=>({absoluteSlot:190,blockHeight:finished ? 201 : 100,epoch:0,slotIndex:0,slotsInEpoch:300});
   ch.rpc.getFirstAvailableBlock=async()=>0;
   ch.balances=async(k,s=ch.confirmationSlot(m))=>{
@@ -81,16 +87,24 @@ for (const outcome of ["confirmed","expired"] as const) test("processed push, sh
   const socket=feed["socket"]!;
   Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});
   socket.emit("open");assert.deepEqual(subscriptions,r.entries.map((e,i)=>({jsonrpc:"2.0",method:"accountSubscribe",id:i+1,
-    params:[e.m,{commitment:"processed",encoding:"base64"}]})));
+    params:[e.m,{commitment:"confirmed",encoding:"base64"}]})));
   const frame=(v:unknown)=>socket.emit("message",Buffer.from(JSON.stringify(v)),false);
   frame({id:1,result:42});
   if (g) frame({id:2,result:43});
-  const notice=(slot:number)=>frame({method:"accountNotification",params:{subscription:42,result:{
-    context:{slot},value:{owner:c.program,data:[data,"base64"]}}}});
+  const notice=(slot:number,bytes=data,subscription=42)=>frame({method:"accountNotification",params:{subscription,result:{
+    context:{slot},value:{owner:c.program,data:[bytes,"base64"]}}}});
   const book=(mid:number,id=token)=>updateBooks(pm["cache"],{event_type:"price_change",timestamp:Date.now(),
     price_changes:[{asset_id:id,best_bid:mid-.01,best_ask:mid+.01}]});
-  if (g) {book(.4,"103");feed.source(sibling,true);feed.pool(sibling,pool);}
+  const otherData=(await coder.encode("market",{...pool,reserveNo:fixed(20e6)})).toString("base64");
+  if (g) {
+    book(.4,"103");feed.source(sibling,true);
+    ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:99},value:{owner:ch.client.programId,data:Buffer.from(data,"base64"),lamports:1,executable:false}});
+    await ch.market(new PublicKey(sibling));notice(97,otherData,43);
+    ch.onMarket!(sibling,{...pool,reserveNo:fixed(20e6)},96);
+  }
   book(.62);feed.source(m,true);await ch.balances(key);await ch.refreshSol();
+  ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);ch.onBalances!(m,{yes:1,no:1,usdc:0},9);
+  assert.equal(feed["tracked"].get(m)!.inventory!.yes,0);assert.equal(feed["cash"]!.usdc,25e6);
   const sends:Transaction[]=[];
   let release!:()=>void;
   const submitted=new Promise<void>(resolve=>{release=resolve;});
@@ -105,6 +119,8 @@ for (const outcome of ["confirmed","expired"] as const) test("processed push, sh
     }
     return pending.signature;
   };
+  notice(98);notice(98,otherData);notice(98);
+  await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
   notice(100);notice(100);notice(99);
   await until(()=>sends.length===1);
   await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/in flight/);
@@ -114,24 +130,26 @@ for (const outcome of ["confirmed","expired"] as const) test("processed push, sh
   const tx=sends[0], memo=JSON.parse(tx.instructions.at(-1)!.data.toString());
   assert.equal(memo.ref,.62);assert.equal(memo.k,"trade");
   const target=g ? .62/1.02 : .62;
-  if (g) assert.match(memo.why,/raw ref sum 1.0200, normalized sum 1.0000, normalized target 0.6078/);
+  if (g) assert.match(memo.why,/group sum 1.0000 .*raw ref sum 1.0200, normalized sum 1.0000, normalized target 0.6078/);
   const timing=ch.account(m).pending!.fast!;
   const floor=Number(tx.instructions.at(-2)!.data.readBigUInt64LE(tx.instructions.at(-2)!.data.length-8));
   assert.ok([timing.receivedAt,timing.decidedAt].some(at=>sizeTrade(pool,target,{yes:0,no:0,usdc:25e6,exposure:0},
     c,Math.floor(at/1000)).trade?.minOutput===floor));
-  assert.equal(rows.filter(l=>l.event==="fast_skip").length,1);
+  assert.equal(rows.filter(l=>l.event==="fast_skip" && l.m===m).length,1);
   await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/pending/);
   book(.72);notice(102);notice(102);assert.equal(sends.length,1);
   finished=true;blockhash=Keypair.generate().publicKey.toBase58();
   await ch.ready(m);finished=false;
+  if (outcome==="expired") {
+    notice(190);notice(102);await sleep(5);assert.equal(sends.length,1);
+    notice(191);
+  }
   await until(()=>sends.length===2 && !ch.sending.has(m));
   assert.equal(JSON.parse(sends[1].instructions.at(-1)!.data.toString()).ref,.72);
   const record=rows.find(l=>l.event==="fast_trade")!;
   assert.equal(record.triggerSlot,100);assert.equal(record.landingSlot,outcome==="confirmed"?101:null);
   assert.equal(record.slotsToLand,outcome==="confirmed"?1:null);
   assert.ok(record.receivedAt<=record.decidedAt && record.decidedAt<=record.sentAt);
-  assert.ok(feed.recent(m));socket.emit("close");assert.equal(feed.recent(m),false);
-  // The production slow-loop entry point still prices and submits during the outage.
   finished=true;await ch.ready(m);
   if (g) {
     await r.status([sibling],"manual","fixture status change");
@@ -145,7 +163,51 @@ for (const outcome of ["confirmed","expired"] as const) test("processed push, sh
     clobTokenIds:[token,"102"],closed:false,endDate:new Date((now+10000)*1000).toISOString()});
   pm.usable=async()=>pm.cached(token);
   let slow=0;ch.send=async(memo,_,opts)=>{if(memo.k==="trade"){assert.ok(await opts?.prepareSwap?.());slow++;}return 200;};
+  book(.74);await track(ch,pm,r,feed);assert.equal(slow,1);
+  socket.emit("close");slow=0;
   await track(ch,pm,r,feed);assert.equal(slow,1);
   await until(()=>!!feed["socket"] && feed["socket"]!==socket);
   feed["socket"]!.emit("open");assert.equal(subscriptions.length,2);
+});
+test("invalid tracking entries and individual subscription errors leave healthy subscriptions active",t=>{
+  const c=config({}),ch=new Chain(c,Keypair.generate()),r=new Registry("",true),pm=new Polymarket(c);
+  ch.devnetVerified=true;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:1},value:{blockhash:PublicKey.default.toBase58(),lastValidBlockHeight:100}});
+  const keys=[1,2,3].map(i=>ch.client.marketPda(i).toBase58());
+  const entry=(m:string)=>({v:1,k:"mirror",status:"tracking",g:null,m,label:"test",pm:{slug:"test",cond:"test",token:"1"}} as const);
+  r.entries=[entry("bad!"),entry(keys[0]),entry(keys[1])];
+  t.mock.method(https,"request",()=>Object.assign(new EventEmitter(),{end(){}}));
+  t.mock.method(WebSocket.prototype,"send",()=>{});
+  t.mock.method(WebSocket.prototype,"terminate",function(this:WebSocket){this.emit("close");});
+  const rows:string[]=[];t.mock.method(console,"log",(l:string)=>rows.push(l));
+  const feed=new FastPath(ch,pm,r);t.after(()=>{ch.stopping=true;feed.close();});feed.start();
+  const socket=feed["socket"]!;socket.emit("open");
+  const frame=(v:unknown)=>socket.emit("message",Buffer.from(JSON.stringify(v)),false);
+  frame({id:1,error:{code:-32602,message:"/private?api-key=secret"}});frame({id:2,result:100});
+  const events:string[]=[];t.mock.method(feed as any,"notice",(m:string)=>events.push(m));
+  frame({method:"accountNotification",params:{subscription:100,result:{}}});
+  assert.deepEqual(events,[keys[1]]);
+  ch.atas=()=>{throw new Error("unavailable ATA");};r.entries.push(entry(keys[2]));r.onChange!();
+  assert.equal(feed["socket"],socket);assert.equal(feed["tracked"].size,2);
+  assert.ok(rows.some(l=>l.includes("bad!")));assert.ok(rows.some(l=>l.includes(keys[2])));
+  assert.ok(rows.some(l=>l.includes("RPC -32602")));assert.doesNotMatch(rows.join(""),/private|secret/);
+});
+for (const ack of [true,false]) test(ack ? "two missed pongs reconnect after an answered ping" : "missing subscription ack terminates at ten seconds",t=>{
+  t.mock.timers.enable({apis:["setTimeout","setInterval"]});
+  const c=config({}),ch=new Chain(c,Keypair.generate()),r=new Registry("",true);
+  r.entries=[{v:1,k:"mirror",status:"tracking",m:ch.client.marketPda(1).toBase58(),g:null,label:"test",pm:{slug:"test",cond:"test",token:"1"}}];
+  ch.devnetVerified=true;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:1},value:{blockhash:PublicKey.default.toBase58(),lastValidBlockHeight:100}});
+  t.mock.method(https,"request",()=>Object.assign(new EventEmitter(),{end(){}}));
+  t.mock.method(WebSocket.prototype,"send",()=>{});t.mock.method(WebSocket.prototype,"ping",()=>{});
+  let terminated=0;
+  t.mock.method(WebSocket.prototype,"terminate",function(this:WebSocket){terminated++;this.emit("close");});
+  const feed=new FastPath(ch,new Polymarket(c),r);t.after(()=>{ch.stopping=true;feed.close();});
+  feed.start();const socket=feed["socket"]!;socket.emit("open");
+  if (ack) {
+    socket.emit("message",Buffer.from(JSON.stringify({id:1,result:41})),false);
+    t.mock.timers.tick(5000);socket.emit("pong");t.mock.timers.tick(5000);t.mock.timers.tick(5000);
+    assert.equal(terminated,0);t.mock.timers.tick(5000);
+  } else {t.mock.timers.tick(9999);assert.equal(terminated,0);t.mock.timers.tick(1);}
+  assert.equal(terminated,1);t.mock.timers.tick(1000);assert.ok(feed["socket"] && feed["socket"]!==socket);
 });

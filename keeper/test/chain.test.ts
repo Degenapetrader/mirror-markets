@@ -21,7 +21,8 @@ async function setup(t: import("node:test").TestContext,dry = false) {
   const buy = action("trade",m.toBase58(),"align group leg to Polymarket at open",.6,.5,.595);
   const ixs = [...ch.atas(m,true),await ch.client.ix.swap({signer:key.publicKey,creatorAuthority:key.publicKey,market:m,
     direction:"usdcToYes",amountIn:100,minOutput:150})];
-  ch.rpc.getBalance=async()=>1e9;
+  ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
+  ch.freeCash=async()=>1e9-ch.reservedCash();
   let height = 1;
   ch.rpc.getLatestBlockhashAndContext = async()=>({context:{slot:height},value:{
     blockhash:ch.client.marketPda(++height).toBase58(),lastValidBlockHeight:100}});
@@ -68,6 +69,79 @@ test("push copies use identical signed bytes, drop wrong-genesis endpoints and i
   await ch.ready(m.toBase58());assert.equal(ch.account(buy.m).exposure,100);
   await ch.send(buy,ixs,{cost:100});assert.deepEqual(extras,[valid]);
 });
+test("identical signed bytes cannot debit twice across fast and slow paths",async t=>{
+  for (const firstFast of [true,false]) {
+    const {ch,buy,ixs}=await setup(t),hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+    let reads:unknown, sends=0;
+    ch.rpc.getLatestBlockhashAndContext=async opts=>{reads=opts;return {...hash,context:{slot:40}};};
+    ch.rpc.sendRawTransaction=async()=>{sends++;return "signature";};
+    ch.rpc.getSignatureStatuses=async()=>({context:{slot:40},value:[{slot:40,confirmationStatus:"confirmed",confirmations:1,err:null}]});
+    const fast={hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100};
+    await ch.send(buy,ixs,{cost:100,fast:firstFast?fast:undefined});await ch.ready(buy.m);
+    await assert.rejects(ch.send(buy,ixs,{cost:100,fast:firstFast?undefined:fast}),/fresh signing blockhash/);
+    if (firstFast) assert.deepEqual(reads,{commitment:"confirmed",minContextSlot:40});
+    assert.equal(sends,1);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).pending,undefined);
+  }
+});
+test("concurrent positive-cost reservations enforce wallet cash and the top-up reserve",async t=>{
+  const {ch,buy,ixs}=await setup(t);
+  ch.freeCash=async()=>150-ch.reservedCash();
+  ch.rpc.sendRawTransaction=async()=>{throw new Error("ambiguous");};
+  const outcomes=await Promise.allSettled([ch.send(buy,ixs,{cost:100}),
+    ch.send({...buy,k:"create",m:ch.client.marketPda(2).toBase58()},[],{cost:100})]);
+  assert.deepEqual(outcomes.map(o=>o.status==="rejected" && o.reason.message).sort(),["Wallet cash exhausted","ambiguous"]);
+  const third={...buy,k:"create" as const,m:ch.client.marketPda(3).toBase58()};
+  await assert.rejects(ch.send(third,[],{cost:50,keepCash:1}),/cash exhausted/);
+  assert.equal(ch.reservedCash(),100);
+});
+test("shutdown drains pending reconciliation, submission and journal writes before releasing ownership",async t=>{
+  const {ch,buy,ixs,key,c,file}=await setup(t);
+  ch.rpc.sendRawTransaction=async()=>{throw new Error("unknown");};
+  await assert.rejects(ch.send(buy,ixs,{cost:1}),/unknown/);
+  let status!:()=>void, sent!:()=>void, entered!:()=>void;
+  const arrived=new Promise<void>(r=>{entered=r;});
+  ch.rpc.getSignatureStatuses=async()=>{await new Promise<void>(r=>{status=r;});
+    return {context:{slot:40},value:[{slot:40,confirmationStatus:"confirmed",confirmations:1,err:null}]};};
+  const reconciliation=ch.ready(buy.m);
+  ch.rpc.sendRawTransaction=async()=>{entered();await new Promise<void>(r=>{sent=r;});throw new Error("unknown");};
+  const other=ch.client.marketPda(2).toBase58();
+  const submit=assert.rejects(ch.send({...buy,k:"create",m:other},[],{cost:1}),/unknown/);
+  await arrived;let drained=false;const drain=ch.drain().then(()=>{drained=true;});
+  status();await reconciliation;assert.equal(drained,false);
+  sent();await submit;await drain;
+  const disk=new Chain(c,key,file);await disk.load();
+  assert.equal(disk.account(buy.m).exposure,1);assert.equal(disk.account(other).pending?.cost,1);
+  await assert.rejects(ch.ready(other),/stopping/);
+});
+test("SOL refresh retains verified eligibility during reads and ignores stale responses and failures",async t=>{
+  const {ch}=await setup(t);
+  let resolve!:(v:{context:{slot:number};value:number})=>void, reject!:(e:Error)=>void;
+  await ch.refreshSol();
+  ch.rpc.getBalanceAndContext=()=>new Promise((ok,fail)=>{resolve=ok;reject=fail;});
+  const old=ch.refreshSol(),failOld=reject;
+  const fresh=ch.refreshSol();assert.equal(ch.canSpend,true);
+  resolve({context:{slot:1010},value:1e9});await fresh;
+  failOld(new Error("old failure"));await assert.rejects(old);assert.equal(ch.canSpend,true);
+  const late=ch.refreshSol();resolve({context:{slot:1005},value:0});await late;
+  assert.equal(ch.solSlot,1010);assert.equal(ch.canSpend,true);
+  const failed=ch.refreshSol();reject(new Error("latest failure"));await assert.rejects(failed);assert.equal(ch.canSpend,false);
+});
+test("verification and submission reject redirects and keep provider response bodies and paths out of logs",async t=>{
+  const {ch,buy,ixs,c}=await setup(t),extra="https://extra.example/private?key=secret",rows:string[]=[];
+  c.sendUrls=[extra];
+  t.mock.method(console,"log",(line:string)=>rows.push(line));
+  t.mock.method(globalThis,"fetch",async(input:string,init:RequestInit)=>{
+    assert.equal(init.redirect,"error");
+    const req=JSON.parse(String(init.body));
+    if (input===extra || req.method==="sendTransaction")
+      return new Response("provider echoed /private?key=secret and api-key=secret",{status:403});
+    return Response.json({jsonrpc:"2.0",id:req.id,result:"devnet"});
+  });
+  await ch.load(true);
+  assert.ok(rows.some(l=>l.includes("extra.example HTTP 403")));
+  await assert.rejects(ch.send(buy,ixs,{cost:1}),{message:"api.devnet.solana.com HTTP 403"});
+  assert.doesNotMatch(rows.join(""),/private|secret|api-key/);
+});
 test("ambiguous send reserves the spend across restart until confirmed, without resubmission",async t=>{
   const {ch,key,c,file,m,buy,ixs} = await setup(t);
   let sends = 0;
@@ -85,7 +159,7 @@ test("ambiguous send reserves the spend across restart until confirmed, without 
   restored.rpc.getSignatureStatuses = async()=>({context:{slot:2},value:[{slot:2,confirmations:1,
     confirmationStatus:"confirmed",err:null}]});
   await restored.ready(m.toBase58()); await restored.ready(m.toBase58());
-  assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2}); assert.equal(sends,1);
+  assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2,landedSignature:ch.account(m.toBase58()).pending!.signature}); assert.equal(sends,1);
 });
 test("swap signing and its persisted reservation use the final prepared amount and output floor",async t=>{
   const {ch,key,c,file,m,buy,ixs}=await setup(t);
@@ -164,12 +238,13 @@ test("only RPC -32002 or simulation logs authorize a fresh signature",async t=>{
   let code=-32002, sends=0;
   t.mock.method(globalThis,"fetch",async (_:unknown,init:RequestInit)=>{
     const request=JSON.parse(init.body as string);
+    assert.equal(init.redirect,"error");
     assert.equal(request.method,"sendTransaction"); sends++;
-    return Response.json({id:request.id,jsonrpc:"2.0",error:{code,message:"upstream error"}});
+    return Response.json({id:request.id,jsonrpc:"2.0",error:{code,message:"/rpc/path?api-key=fixture-key echoed api-key=fixture-key"}});
   });
-  await assert.rejects(ch.send(buy,ixs,{cost:100}),/upstream error/);
+  await assert.rejects(ch.send(buy,ixs,{cost:100}),{message:"api.devnet.solana.com RPC -32002"});
   assert.equal(sends,2); assert.equal(ch.account(m.toBase58()).pending,undefined);
-  code=429; await assert.rejects(ch.send(buy,ixs,{cost:100}),/Simulation failed/);
+  code=429; await assert.rejects(ch.send(buy,ixs,{cost:100}),{message:"api.devnet.solana.com RPC 429"});
   assert.equal(sends,3); assert.equal(ch.account(m.toBase58()).pending?.cost,100);
 });
 test("submission abort deadline is 20 seconds and the reservation survives the timeout",async t=>{
@@ -178,7 +253,7 @@ test("submission abort deadline is 20 seconds and the reservation survives the t
   t.mock.method(globalThis,"fetch",async (_:unknown,init:RequestInit)=>{
     assert.equal(init.signal,controller.signal); controller.abort(new Error("submission timeout")); throw init.signal!.reason;
   });
-  await assert.rejects(ch.send(buy,ixs,{cost:100}),/submission timeout/);
+  await assert.rejects(ch.send(buy,ixs,{cost:100}),{message:"api.devnet.solana.com"});
   assert.ok(ch.account(buy.m).pending?.signature);
 });
 test("pruned initial and follow-up deposits debit only when their expected LP total exists",async t=>{
@@ -218,9 +293,12 @@ test("confirmation backs off on 429, credits once and pins balance reads to conf
   assert.equal(await ch.send(buy,ixs,{cost:100,align:100}),50);
   ch.c.alignMax=1;
   assert.equal(await ch.send({...buy,k:"claim"},ixs,{cost:-90}),50);
-  assert.deepEqual(ch.account(m.toBase58()),{exposure:10,alignedSpend:100,confirmedSlot:50});
-  ch.rpc.getMultipleAccountsInfo=async(_,opts)=>{assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:50});return [null,null,null];};
+  assert.equal(ch.account(m.toBase58()).exposure,10);assert.equal(ch.account(m.toBase58()).alignedSpend,100);
+  assert.equal(ch.account(m.toBase58()).confirmedSlot,50);
+  let observed=0;ch.onBalances=(_,__,slot)=>{observed=slot;};
+  ch.rpc.getMultipleAccountsInfoAndContext=async(_,opts)=>{assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:50});return {context:{slot:55},value:[null,null,null]};};
   await ch.balances(m);
+  assert.equal(observed,55);
   const pinned:string[]=[];
   ch.rpc.getAccountInfo=async(key,opts)=>{assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:50}); pinned.push(key.toBase58());return null;};
   const g=ch.client.groupPda(1);
@@ -288,7 +366,7 @@ test("SOL thresholds log each low loop and gate funded sends and retries while m
   const {ch,buy,ixs}=await setup(t);const rows:{event:string;sol?:number}[]=[];
   t.mock.method(console,"log",(line:string)=>rows.push(JSON.parse(line)));
   let lamports=300_000_000, sends=0, rejectFirst=false;
-  ch.rpc.getBalance=async()=>lamports;
+  ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:lamports});
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:5},value:[{slot:5,confirmationStatus:"confirmed",confirmations:1,err:null}]});
   ch.rpc.sendRawTransaction=async()=>{
     sends++;

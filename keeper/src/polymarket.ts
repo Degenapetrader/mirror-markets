@@ -140,9 +140,11 @@ export class Polymarket {
   private stopped = false;
   constructor(c: Config) { this.c = c; }
   private async get(url: string) {
-    const r = await fetch(url, {signal: AbortSignal.timeout(Math.ceil(this.c.loopSecs*1000)), redirect: "error"});
-    if (!r.ok) throw new Error("Polymarket GET " + r.status + " " + new URL(url).pathname);
-    return r.json();
+    const host=new URL(url).host;
+    const r = await fetch(url, {signal: AbortSignal.timeout(Math.ceil(this.c.loopSecs*1000)), redirect: "error"})
+      .catch(()=>{throw new Error(host);});
+    if (!r.ok) throw new Error(host+" HTTP "+r.status);
+    return r.json().catch(()=>{throw new Error(host+" HTTP "+r.status);});
   }
   async market(slug: string) {
     const m = parseMarket(await this.get("https://gamma-api.polymarket.com/markets/slug/" + encodeURIComponent(slug)));

@@ -28,9 +28,8 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
   if ((env.USDC_MINT ?? mint) !== mint) throw new Error("USDC_MINT must be devnet mUSDC");
   if ((env.PROGRAM_ID ?? program) !== program) throw new Error("PROGRAM_ID must match the pm-AMM deployment");
   const ws = new URL(env.WS_URL || rpc.replace(/^https:/,"wss:"));
-  if (ws.protocol!=="wss:" || ws.username || ws.password || ws.hash ||
-      (ws.host!==url.host && !ws.hostname.split(/[.-]/).includes("devnet")) ||
-      ws.hostname.startsWith("api.devnet.solana.com.")) throw new Error("WS_URL must identify the RPC host or a devnet WSS host");
+  if (ws.protocol!=="wss:" || ws.username || ws.password || ws.hash) throw new Error("WS_URL must be a secure WebSocket endpoint");
+  const wsAllowed=ws.host===url.host || ws.host===new URL(devnet).host;
   if (env.FAST_PATH!==undefined && !["true","false"].includes(env.FAST_PATH)) throw new Error("FAST_PATH must be true or false");
   if (env.DRY_RUN !== undefined && !["true", "false"].includes(env.DRY_RUN))
     throw new Error("DRY_RUN must be true or false");
@@ -48,7 +47,7 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     return raw;
   }
   const c = {
-    rpc, ws:ws.href, fast:env.FAST_PATH!=="false", program: env.PROGRAM_ID ?? program, mint,
+    rpc, ws:ws.href, wsAllowed, fast:env.FAST_PATH!=="false", program: env.PROGRAM_ID ?? program, mint,
     sendUrls:(env.SEND_URLS ?? (official ? "" : devnet)).split(",").map(s=>s.trim()).filter(Boolean),
     keypair: env.KEEPER_KEYPAIR || join(homedir(), ".pricekeeper-devnet.keypair.json"),
     loopSecs: num("LOOP_SECS", 15, 2147483, true),

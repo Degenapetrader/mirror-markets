@@ -74,7 +74,8 @@ test("legacy first seed and preflight retry check the projected empty or already
   const legacy=legacyOpening(ch,"a",end,.75);
   await writeFile(c.registry,JSON.stringify([legacy])); await r.load();
   await writeFile(join(dir,"journal.json"),JSON.stringify({wallet:ch.signer.toBase58(),program:c.program,accounts:{[legacy.m]:{exposure:0,alignedSpend:0}}})); await ch.load();
-  ch.rpc.getBalance=async()=>1e9;
+  ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
+  ch.freeCash=async()=>1e9-ch.reservedCash();
   let publicSeed=false, keeperSeed=false, mid=.75, tries=0, hash=0;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"a",closed:false,
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
@@ -115,7 +116,8 @@ test("atomic standalone opens and seeds at fresh odds and reconciles its single 
   let reads=0, sends=0, hash=0, validated=false;
   pm.price=async()=>{const mid=++reads<=2?.6234:.6578;return {mid,bid:mid-.001,ask:mid+.001,time:Date.now(),observedAt:Date.now()};};
   ch.market=async()=>null; ch.lp=async()=>null;
-  ch.rpc.getBalance=async()=>1e9;
+  ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
+  ch.freeCash=async()=>1e9-ch.reservedCash();
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
   ch.rpc.sendRawTransaction=async bytes=>{
     sends++; const tx=Transaction.from(bytes); assert.ok(tx.verifySignatures());assert.ok(bytes.length<=PACKET_DATA_SIZE);
@@ -150,7 +152,8 @@ async function discovery(t:import("node:test").TestContext) {
     outcomes:["Yes","No"],endDate:new Date(end*1000).toISOString(),negRisk:true,closed:false});
   pm.market=async slug=>sources(slug);
   pm.price=async()=>({mid:.5,bid:.499,ask:.501,time:Date.now(),observedAt:Date.now()});
-  ch.market=async()=>null;ch.lp=async()=>null;ch.rpc.getBalance=async()=>1e9;
+  ch.market=async()=>null;ch.lp=async()=>null;ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
+  ch.freeCash=async()=>1e9-ch.reservedCash();
   let hash=0;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:4},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
@@ -212,13 +215,13 @@ test("discovery rechecks SOL before binary, daily and group append and again bef
       daily:kind==="daily"?[{asset:"BTC"}]:[],group:kind==="group"?[{eventSlug:"evt",maxLegs:2}]:[]}));
     ch.group=async()=>null;pm.event=async()=>({slug:"evt",name:"event",markets:[sources("one"),sources("two")]});
     let checks=0,sends=0;
-    ch.rpc.getBalance=async()=>++checks===1 && kind==="memo" ? 100_000_000 : 99_999_999;
+    ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:++checks===1 && kind==="memo" ? 100_000_000 : 99_999_999});
     ch.rpc.sendRawTransaction=async()=>{sends++;return "sig";};
     await refreshMirrors(ch,pm,r);assert.equal(sends,0);
     assert.equal(checks,kind==="memo"?2:1);assert.equal(r.entries.length,kind==="memo"?1:0);
     if (kind==="memo") {
       assert.equal(r.entries[0].statusMemo?.status,"opening");
-      ch.rpc.getBalance=async()=>100_000_000;await ch.refreshSol();await r.flush(r.entries[0].m);
+      ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:100_000_000});await ch.refreshSol();await r.flush(r.entries[0].m);
       assert.equal(sends,1);assert.equal(r.entries[0].statusMemo,undefined);
     }
   }

@@ -23,7 +23,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   await writeFile(c.registry,"[]");
   await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[{eventSlug:"fixture",maxLegs:2}]}));
   const authority = Keypair.generate(), ch = new Chain(c,authority,join(dir,"state.json")), client = ch.client, pm = new Polymarket(c);
-  ch.rpc.getBalance=async()=>1e9;
+  ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
   const transitions:{m:string;status:string}[]=[];
   const r = new Registry(c.registry,false,async memo=>{transitions.push(memo);}); await r.load();
   const end = Math.floor(Date.now()/1000)+86400;

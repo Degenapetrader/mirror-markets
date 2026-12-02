@@ -41,6 +41,17 @@ test("cash, per trade, per market, alignment and face-value inventory caps bind"
   assert.equal(sizeTrade(market(),.98,inv,limits,clock,0).trade,null);
   assert.equal(sizeTrade(market(),.98,{...inv,exposure:150e6},limits,clock).trade,null);
 });
+test("exhausted paid alignment and low-SOL cash budgets permit inventory repricing in both directions",()=>{
+  for (const ref of [.3,.7]) {
+    const wallet={...inv,exposure:limits.maxExposure+1,yes:35000,no:35000};
+    for (const [remaining,usdc] of [[0,1e6],[10e6,0]]) {
+      const t=sizeTrade(market(),ref,{...wallet,usdc},{...limits,maxTrade:12000},clock,remaining).trade!;
+      assert.equal(t.amountIn,12000);assert.equal(t.direction,ref>.5?"noToYes":"yesToNo");
+      assert.equal(t.quote.fee,0);assert.ok(t.free);
+    }
+    assert.equal(sizeTrade(market(),ref,{...wallet,yes:0,no:0},limits,clock,0).trade,null);
+  }
+});
 test("no trade below thresholds, inside band, at expiry or with unusable inputs",()=>{
   for (const r of [.50,.506,.494]) {
     const d = sizeTrade(market(),r,{...inv,yes:1e6,no:1e6},limits,clock);

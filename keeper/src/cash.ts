@@ -6,6 +6,7 @@ import { dailySlugs, Polymarket, quality } from "./polymarket.ts";
 import type { Registry } from "./registry.ts";
 
 export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
+  if (!ch.canSpend) return;
   const c=ch.c, cash=await ch.freeCash();
   if (cash<=c.reserve || ch.stopping) return;
   const current=new Set(["BTC","ETH","SOL"].map(asset=>dailySlugs(asset)[0]));

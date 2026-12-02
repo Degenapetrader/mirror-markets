@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { capitalPhi, inversePhi, phi } from "../../shared/quote.ts";
 import { createRequire } from "node:module";
 import { track } from "../src/main.ts";
-import { SendTransactionError, Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { SendTransactionError, Keypair, PACKET_DATA_SIZE, PublicKey, Transaction } from "@solana/web3.js";
 import type { MarketAccount, GroupMarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { config, root } from "../src/config.ts";
 import { Chain } from "../src/chain.ts";
@@ -14,7 +14,12 @@ import { Registry } from "../src/registry.ts";
 import { Polymarket, parseMarket } from "../src/polymarket.ts";
 import { refreshMirrors } from "../src/mirror.ts";
 
-test("registry intent recovers a standalone create and seed when a live midpoint returns to bootstrap odds",async t=>{
+function legacyOpening(ch:Chain,cond:string,end:number,ref:number) {
+  const id=createHash("sha256").update(JSON.stringify([ch.signer.toBase58(),"",cond])).digest().readBigUInt64LE();
+  return {v:1,k:"mirror",m:ch.client.marketPda(id).toBase58(),pm:{slug:"fixture",cond,token:"1"},
+    g:null,label:"Fixture?",status:"opening",opening:{end,ref}};
+}
+test("a legacy standalone create is seeded when a live midpoint returns to bootstrap odds",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-opening-"));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
@@ -24,19 +29,18 @@ test("registry intent recovers a standalone create and seed when a live midpoint
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"condition",closed:false,
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
   pm.price=async()=>({time:Date.now(),bid:.49,ask:.51,mid:.5});
-  let created=false, deposited=0, creates=0, seeds=0;
-  ch.market=async()=>created?{endTs:{toNumber:()=>end},group:PublicKey.default,initialPriceBps:5000,
-    lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount:null;
+  let deposited=0, seeds=0;
+  await writeFile(c.registry,JSON.stringify([legacyOpening(ch,"condition",end,.5)])); await r.load();
+  ch.market=async()=>({endTs:{toNumber:()=>end},group:PublicKey.default,initialPriceBps:5000,
+    lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount);
   ch.account=()=>({exposure:deposited,alignedSpend:0});
   ch.client.fetchLpPosition=async()=>deposited?{collateralDeposited:{toNumber:()=>deposited}} as LpPositionAccount:null;
   ch.send=async (memo,_,opts)=>{
     const disk=new Registry(c.registry,false); await disk.load();
     assert.equal(disk.entries[0].m,memo.m); assert.equal(disk.entries[0].status,"opening");
-    if (memo.k==="create") { created=true; creates++; throw new Error("crash after create"); }
     if (memo.k==="deposit") { memo=await opts!.prepareDepositMemo!(); await opts!.beforeSubmit!(); assert.equal(memo.ref,.509); deposited=opts!.cost!; seeds++; throw new Error("crash after seed"); }
     assert.fail("unexpected action");
   };
-  await refreshMirrors(ch,pm,r); assert.equal(creates,1); assert.equal(deposited,0);
   await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[]}));
   pm.price=async()=>({time:Date.now(),bid:.519,ask:.521,mid:.52});
   await r.load(); await refreshMirrors(ch,pm,r);
@@ -46,7 +50,7 @@ test("registry intent recovers a standalone create and seed when a live midpoint
   pm.price=async()=>assert.fail("already funded pool needs no book");
   await r.load(); assert.equal(r.entries[0].status,"opening");
   await refreshMirrors(ch,pm,r); await r.load();
-  assert.equal(r.entries[0].status,"tracking"); assert.equal(creates,1); assert.equal(seeds,1);
+  assert.equal(r.entries[0].status,"tracking"); assert.equal(seeds,1);
   const record=r.entries[0]; deposited=0;
   for (const expired of [false,true]) {
     if (expired) end=Math.floor(Date.now()/1000)-1;
@@ -58,7 +62,7 @@ test("registry intent recovers a standalone create and seed when a live midpoint
     assert.equal(r.entries[0].status,"tracking");assert.equal(seeds,1);assert.equal(deposited,0);
   }
 });
-test("first seed and preflight retry check the projected empty or already bootstrapped pool",async t=>{
+test("legacy first seed and preflight retry check the projected empty or already bootstrapped pool",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-seed-")); t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
   await writeFile(c.mirrors,JSON.stringify({daily:[],binary:[{slug:"fixture"}],group:[]}));
@@ -66,34 +70,74 @@ test("first seed and preflight retry check the projected empty or already bootst
   const {bn}:typeof import("@pm-amm/sdk")=createRequire(import.meta.url)("@pm-amm/sdk");
   const at=Math.floor(Date.now()/1000), end=at+3600;
   t.mock.method(Date,"now",()=>at*1000);
-  let created=false, publicSeed=false, keeperSeed=false, mid=.75, tries=0, hash=0;
+  const legacy=legacyOpening(ch,"a",end,.75);
+  await writeFile(c.registry,JSON.stringify([legacy])); await r.load();
+  await writeFile(join(dir,"journal.json"),JSON.stringify({wallet:ch.signer.toBase58(),program:c.program,accounts:{[legacy.m]:{exposure:0,alignedSpend:0}}})); await ch.load();
+  ch.rpc.getBalance=async()=>1e9;
+  let publicSeed=false, keeperSeed=false, mid=.75, tries=0, hash=0;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"a",closed:false,
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
   pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now()});
   const z=inversePhi(.85), depth=60, fixed=(n:number)=>bn(BigInt(Math.round(n*2**48)));
-  ch.market=async()=>created?{endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
+  ch.market=async()=>({endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
     group:PublicKey.default,lZero:fixed(publicSeed?1:0),reserveNo:fixed(depth*(z*.85+phi(z))),
-    reserveYes:fixed(depth*(z*.85+phi(z)-z)),winningSide:0,resolved:false} as MarketAccount:null;
+    reserveYes:fixed(depth*(z*.85+phi(z)-z)),winningSide:0,resolved:false} as MarketAccount);
   ch.lp=async()=>keeperSeed ? {collateralDeposited:bn(c.seed)} as LpPositionAccount:null;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:4},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
   ch.rpc.sendRawTransaction=async bytes=>{
     const memo=JSON.parse(Transaction.from(bytes).instructions.at(-1)!.data.toString());
-    if (memo.k==="create") created=true;
-    else {
-      tries++;
-      if (!publicSeed) {
-        assert.equal(memo.pool,Number(mid.toFixed(4))); publicSeed=true;
-        throw new SendTransactionError({action:"simulate",signature:"",transactionMessage:"fixture",logs:["Program failed"]});
-      }
-      assert.equal(memo.ref,.85);assert.equal(memo.pool,.85);keeperSeed=true;
+    assert.equal(memo.k,"deposit"); tries++;
+    if (!publicSeed) {
+      assert.equal(memo.pool,Number(mid.toFixed(4))); publicSeed=true;
+      throw new SendTransactionError({action:"simulate",signature:"",transactionMessage:"fixture",logs:["Program failed"]});
     }
+    assert.equal(memo.ref,.85);assert.equal(memo.pool,.85);keeperSeed=true;
     return "sig";
   };
-  await refreshMirrors(ch,pm,r); assert.ok(created);assert.equal(tries,0);assert.equal(r.entries[0].status,"opening");
+  await refreshMirrors(ch,pm,r); assert.equal(tries,0);assert.equal(r.entries[0].status,"opening");
   mid=capitalPhi(inversePhi(.75)*Math.sqrt(3600/14400));
   await refreshMirrors(ch,pm,r);assert.equal(tries,1);assert.equal(keeperSeed,false);
   mid=.85;await refreshMirrors(ch,pm,r);assert.equal(tries,2);assert.equal(r.entries[0].status,"tracking");
+});
+test("atomic standalone opens and seeds at fresh odds and reconciles its single reserved signature",async t=>{
+  const dir=await mkdtemp(join(root,"keeper","test-atomic-"));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
+  const wallet=Keypair.generate(),journal=join(dir,"journal.json"),ch=new Chain(c,wallet,journal),pm=new Polymarket(c);
+  const r=new Registry(c.registry,false), end=Math.floor(Date.now()/1000)+86400;
+  const slug="btc-updown-1d-1796144400", cond="0x"+"b".repeat(64), token="7".repeat(77), label="買".repeat(21);
+  await writeFile(c.mirrors,JSON.stringify({binary:[{slug}],group:[],daily:[]}));
+  pm.market=async()=>parseMarket({slug,question:label,conditionId:cond,clobTokenIds:[token,"8"],outcomes:["Up","Down"],
+    closed:false,endDate:new Date(end*1000).toISOString()});
+  let reads=0, sends=0, hash=0, validated=false;
+  pm.price=async()=>{const mid=++reads<=2?.6234:.6578;return {mid,bid:mid-.001,ask:mid+.001,time:Date.now()};};
+  ch.market=async()=>null; ch.lp=async()=>null;
+  ch.rpc.getBalance=async()=>1e9;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
+  ch.rpc.sendRawTransaction=async bytes=>{
+    sends++; const tx=Transaction.from(bytes); assert.ok(tx.verifySignatures());assert.ok(bytes.length<=PACKET_DATA_SIZE);
+    const [init,seed]=tx.instructions.filter(ix=>ix.programId.equals(ch.client.programId));
+    assert.equal(init.data.readUInt16LE(init.data.length-2),6578);
+    assert.equal(seed.data.readBigUInt64LE(seed.data.length-8),BigInt(c.seed));
+    const memos=tx.instructions.slice(-2).map(ix=>JSON.parse(ix.data.toString()));
+    assert.equal(memos[0].k,"mirror"); assert.equal(memos[0].label,r.entries[0].label);
+    assert.ok(Buffer.byteLength(memos[0].label)<Buffer.byteLength(label));assert.ok(label.startsWith(memos[0].label));
+    assert.deepEqual([memos[1].k,memos[1].why,memos[1].ref],["create","open and seed mirror",.6578]);
+    const reservation=ch.account(r.entries[0].m).pending!;
+    assert.equal(reservation.cost,c.seed);assert.equal(reservation.expectedDeposit,c.seed);
+    validated=true;throw new Error("response lost");
+  };
+  await refreshMirrors(ch,pm,r);assert.equal(sends,0);assert.equal(r.entries[0].status,"opening");
+  // A pre-upgrade intent can still carry a label sized for initialization alone.
+  await writeFile(c.registry,JSON.stringify([{...r.entries[0],label}]));await r.load();
+  await refreshMirrors(ch,pm,r);assert.equal(sends,1);assert.ok(validated);assert.ok(ch.account(r.entries[0].m).pending);
+  const restarted=new Chain(c,wallet,journal);await restarted.load();await r.load();
+  restarted.rpc.getSignatureStatuses=async()=>({context:{slot:5},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
+  restarted.market=async()=>({group:PublicKey.default,endTs:{toNumber:()=>end},initialPriceBps:6578} as MarketAccount);
+  restarted.lp=async()=>({collateralDeposited:{toNumber:()=>c.seed}} as LpPositionAccount);
+  restarted.send=async()=>assert.fail("duplicate create or deposit");
+  await refreshMirrors(restarted,pm,r);assert.equal(r.entries[0].status,"tracking");
+  assert.equal(restarted.account(r.entries[0].m).exposure,c.seed); assert.equal(restarted.account(r.entries[0].m).pending,undefined);
 });
 test("expired group attaches created slots without a deposit and settles only a complete header",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-expired-"));

@@ -77,6 +77,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
   async function sized(e:Entry,m:MarketAccount,ref:number,aligning:boolean,correction=false,total?:number) {
     const key = new PublicKey(e.m), budget = ch.account(e.m);
     const inv = {...await ch.balances(key), exposure:budget.exposure};
+    if (!ch.canSpend) inv.usdc=0;
     const deposited = aligning ? (await ch.lp(key))?.collateralDeposited.toNumber() : 0;
     const reserve = deposited === c.openSeed+c.seed ? 0 : c.seed;
     const room = Math.min(c.alignMax-budget.alignedSpend, c.maxExposure-inv.exposure-reserve);
@@ -112,7 +113,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry) {
       if (group) await group.recheck(); else await revalidate([e],[latest]);
       log("swap_quote",{m:e.m,direction:t.direction,amountIn:t.amountIn,minOutput:t.minOutput});
       return {memo:action("trade",e.m,why,group?.rawRef ?? latest.mid,t.pool,t.quote.priceAfter),ixs:[...ch.atas(key,true),ix],
-        cost:t.free ? 0 : t.amountIn,align:aligning ? t.amountIn : 0,
+        cost:t.free ? 0 : t.amountIn,align:aligning && !t.free ? t.amountIn : 0,
         validUntil:Math.min(current.endTs.toNumber()*1000,(group?.oldest ?? latest.time)+c.staleSecs*1000)};
     };
     await ch.send(action("trade",e.m,preview.reason,price.mid,preview.trade.pool,preview.trade.quote.priceAfter),[],{prepareSwap});
@@ -353,7 +354,9 @@ async function run() {
     log("started",{wallet:signer.toBase58(),dryRun:c.dry});
     while (!ch.stopping) {
       const start = Date.now();
-      try { await ch.claimFaucet(); } catch (error) { log("faucet_error",{reason:message(error)}); }
+      let lowSol=false;
+      try { lowSol=!await ch.refreshSol(true); } catch (error) { log("sol_balance_error",{reason:message(error)}); }
+      try { await ch.claimFaucet(lowSol); } catch (error) { log("faucet_error",{reason:message(error)}); }
       for (const e of registry.entries) if (e.statusMemo) {
         try { await registry.flush(e.m); } catch (error) { log("status_pending",{m:e.m,reason:message(error)}); }
       }

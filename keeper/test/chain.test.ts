@@ -21,6 +21,7 @@ async function setup(t: import("node:test").TestContext,dry = false) {
   const buy = action("trade",m.toBase58(),"align group leg to Polymarket at open",.6,.5,.595);
   const ixs = [...ch.atas(m,true),await ch.client.ix.swap({signer:key.publicKey,creatorAuthority:key.publicKey,market:m,
     direction:"usdcToYes",amountIn:100,minOutput:150})];
+  ch.rpc.getBalance=async()=>1e9;
   let height = 1;
   ch.rpc.getLatestBlockhashAndContext = async()=>({context:{slot:height},value:{
     blockhash:ch.client.marketPda(++height).toBase58(),lastValidBlockHeight:100}});
@@ -198,7 +199,35 @@ test("opening status reconstructs keeper deposits before it can create accountin
   ch.lp=async()=>({collateralDeposited:{toNumber:()=>c.maxExposure-100}} as LpPositionAccount);
   ch.rpc.sendRawTransaction=async()=>{assert.equal(ch.account(m).exposure,c.maxExposure-100); return "sig";};
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:50},value:[{slot:50,confirmationStatus:"confirmed",confirmations:1,err:null}]});
-  await ch.send(status,[]); await assert.rejects(ch.send({...buy,m},[],{cost:101}),/capital cap/);
+  await ch.send(status,[]);assert.equal(ch.account(m).alignedSpend,c.alignMax);
+  await assert.rejects(ch.send({...buy,m},[],{cost:1,align:1}),/capital cap/);
+  await ch.send({...buy,m},[],{cost:0,align:0});
+  for (const k of ["settle","claim","redeem"] as const) await ch.send({...buy,k,m},[],{cost:0});
+  await assert.rejects(ch.send({...buy,m},[],{cost:101}),/capital cap/);
+});
+test("SOL thresholds log each low loop and gate funded sends and retries while maintenance continues",async t=>{
+  const {ch,buy,ixs}=await setup(t);const rows:{event:string;sol?:number}[]=[];
+  t.mock.method(console,"log",(line:string)=>rows.push(JSON.parse(line)));
+  let lamports=300_000_000, sends=0, rejectFirst=false;
+  ch.rpc.getBalance=async()=>lamports;
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:5},value:[{slot:5,confirmationStatus:"confirmed",confirmations:1,err:null}]});
+  ch.rpc.sendRawTransaction=async()=>{
+    sends++;
+    if (rejectFirst) {rejectFirst=false;lamports=99_999_999;
+      throw new SendTransactionError({action:"simulate",signature:"",transactionMessage:"rejected",logs:["failed"]});}
+    return "sig";
+  };
+  assert.equal(await ch.refreshSol(true),true);assert.equal(rows.length,0);
+  lamports=299_999_999; await ch.refreshSol(true);await ch.refreshSol(true);
+  assert.equal(rows.filter(r=>r.event==="low_sol").length,2);
+  lamports=100_000_000;await ch.refreshSol(true); await ch.send(buy,ixs,{cost:10});
+  rejectFirst=true;await assert.rejects(ch.send(buy,ixs,{cost:10}),/SOL balance/);
+  assert.equal(sends,2);assert.equal(ch.account(buy.m).pending,undefined);assert.equal(ch.canSpend,false);
+  for (const [k,options] of [["create",{createsMarket:true}],["deposit",{cost:100}],["trade",{cost:1}]] as const)
+    await assert.rejects(ch.send({...buy,k},ixs,options),/SOL balance/);
+  for (const k of ["trade","settle","claim","redeem"] as const) await ch.send({...buy,k},[],{cost:0});
+  assert.equal(sends,6);
+  lamports=100_000_000;await ch.refreshSol(true);await ch.send({...buy,k:"deposit"},ixs,{cost:10});assert.equal(sends,7);
 });
 test("funding reads every group market and the destination LP in one pinned RPC response",async t=>{
   const {ch,m}=await setup(t), legs=[m,ch.client.marketPda(2)], dest=legs[1];

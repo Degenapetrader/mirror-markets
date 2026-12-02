@@ -38,6 +38,9 @@ test("faucet thresholds, dry run, persisted cooldown and both forms of Retry-Aft
     return retry ? new Response("limited",{status:429,headers:{"Retry-After":retry}}) : new Response("ok");
   });
   ch.freeCash=async()=>cash; await ch.claimFaucet(); assert.equal(requests,0);
+  c.dry=true;await ch.claimFaucet(true);assert.equal(requests,0);c.dry=false;
+  await ch.claimFaucet(true);assert.equal(requests,1);await ch.claimFaucet(true);assert.equal(requests,1);
+  at+=61*60000;requests=0;
   cash--; c.dry=true; await ch.claimFaucet(); assert.equal(requests,0); c.dry=false;
   await Promise.all([ch.claimFaucet(),ch.claimFaucet()]); assert.equal(requests,1);
   ch=new Chain(c,wallet,file);await ch.load();ch.freeCash=async()=>cash;

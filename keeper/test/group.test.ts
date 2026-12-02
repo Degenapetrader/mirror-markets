@@ -141,6 +141,11 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   assert.deepEqual(r.entries.map(e=>e.status),["aligning","aligning"]);
   assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100));
+  const beforeInventory=calls.length, first=r.entries[0], firstBudget={...ch.account(first.m)}, cashOnly=ch.balances;
+  ch.balances=async key=>({...await cashOnly(key),no:key.toBase58()===first.m && calls.length===beforeInventory ? 50000 : 0});
+  await track(ch,pm,r);ch.balances=cashOnly;
+  assert.equal(calls.length,beforeInventory+1);assert.equal(calls.at(-1)!.m,first.m);
+  assert.equal(calls.at(-1)!.k,"trade");assert.deepEqual(ch.account(first.m),firstBudget);
   c.alignMax = 40e6;
   changedPool=true; await track(ch,pm,r);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend===100)); changedPool=false;

@@ -21,8 +21,9 @@ export function sizeTrade(m: MarketLike, ref: number, inv: Inventory, limits: Li
     const direction = free ? (sign > 0 ? "noToYes" : "yesToNo") : (sign > 0 ? "usdcToYes" : "usdcToNo");
     // Outcome tokens are capped at face value. Recycling inventory deploys no new collateral.
     const available = free ? inventory : Math.min(inv.usdc, limits.maxExposure - inv.exposure);
-    let hi = Math.min(limits.maxTrade, available, alignRemaining ?? Number.MAX_SAFE_INTEGER);
-    if (hi < 1 || inv.exposure > limits.maxExposure) return none("inventory or cap exhausted");
+    let hi = Math.min(limits.maxTrade, available);
+    if (!free && alignRemaining!==undefined) hi=Math.min(hi,alignRemaining);
+    if (hi < 1 || (!free && inv.exposure > limits.maxExposure)) return none("inventory or cap exhausted");
     let lo = 0;
     const target = ref - sign * limits.band / 100;
     while (lo < hi) {
@@ -69,6 +70,7 @@ export function sizeTrade(m: MarketLike, ref: number, inv: Inventory, limits: Li
     return { reason: free ? "reprice with fee-free inventory" : "buy underpriced outcome with mUSDC",
       trade: { direction, amountIn: lo, minOutput: minimum, quote, pool: pool.price, free } } as const;
   }
+  if (alignRemaining!==undefined && (alignRemaining===0 || inv.usdc===0) && inventory>0) return candidate(true);
   if (alignRemaining === undefined && inventory > 0 && gap >= limits.freeGap) {
     const swap = candidate(true);
     if (swap.trade || gap < limits.paidGap) return swap;

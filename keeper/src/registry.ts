@@ -58,6 +58,9 @@ export class Registry {
     });
     for (const r of records) await this.flush(r.m);
   }
+  async openingLabel(m:string,label:string) {
+    await this.update(entries=>entries.map(e=>e.m===m && e.status==="opening" ? {...e,label} : e));
+  }
   async status(markets: string[], status: Status, why:string) {
     for (const m of markets) await this.flush(m);
     await this.update(entries => entries.some(e => markets.includes(e.m) && e.status !== status)

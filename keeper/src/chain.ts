@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, type AccountInfo, type TransactionInstruction } from "@solana/web3.js";
+import { LAMPORTS_PER_SOL, Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, type AccountInfo, type TransactionInstruction } from "@solana/web3.js";
 import type { MarketAccount, GroupMarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction, unpackAccount } from "@solana/spl-token";
 import { createMemoInstruction } from "@solana/spl-memo";
@@ -51,6 +51,7 @@ export class Chain {
   rpc: Connection;
   signer: PublicKey;
   stopping = false;
+  canSpend = true;
   private key: Keypair;
   private file: string;
   private state: Journal;
@@ -94,7 +95,7 @@ export class Chain {
     if (!lp) return;
     const exposure=lp.collateralDeposited.toNumber();
     if (!Number.isSafeInteger(exposure) || exposure<0) throw new Error("Invalid keeper LP deposit total");
-    await this.save(m,a=>a ?? {exposure,alignedSpend:0});
+    await this.save(m,a=>a ?? {exposure,alignedSpend:this.c.alignMax});
     log("accounting_reconstructed",{m,exposure});
   }
   account(m: string): Account {
@@ -151,7 +152,7 @@ export class Chain {
     await this.finish(m,p,!s.err,s.slot);
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options: {
-    mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number;
+    createsMarket?:boolean; mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number;
     prepareDepositMemo?:()=>Promise<Action>;
     prepareSwap?:()=>Promise<{memo:Action;ixs:TransactionInstruction[];cost:number;align:number;validUntil:number}>
   } = {}) {
@@ -166,11 +167,17 @@ export class Chain {
     let previous = "";
     for (let attempt = 0; attempt < 2; attempt++) {
       if (this.stopping) throw new Error("Keeper stopping");
+      // Recheck before each funded attempt: earlier creations in this loop can consume rent.
+      if (this.canSpend && (options.createsMarket || (options.cost ?? 0)>0 || options.prepareSwap)) {
+        try { await this.refreshSol(); } catch (e) { log("sol_balance_error",{reason:message(e)}); }
+      }
+      if (!this.canSpend && (options.createsMarket || (options.cost ?? 0)>0)) throw new Error("SOL balance too low or unavailable for spending");
       const latest = this.c.dry ? undefined : await this.rpc.getLatestBlockhashAndContext("confirmed");
       const swap=await options.prepareSwap?.();
       if (swap) { memo=swap.memo; ixs=swap.ixs; }
       if (options.prepareDepositMemo) memo=await options.prepareDepositMemo();
       const cost=swap?.cost ?? options.cost ?? 0, align=swap?.align ?? options.align ?? 0;
+      if (!this.canSpend && cost>0) throw new Error("SOL balance too low or unavailable for spending");
       const validUntil=swap?.validUntil ?? options.validUntil;
       if (!Number.isSafeInteger(cost) || !Number.isSafeInteger(align) || align < 0 ||
           (cost > 0 && a.exposure + cost > this.c.maxExposure) || (align > 0 && a.alignedSpend + align > this.c.alignMax) ||
@@ -301,8 +308,16 @@ export class Chain {
       throw new Error("Unexpected keeper collateral account");
     return Math.max(0,Number(balance.amount)-accounts.reduce((n,a)=>n+Math.max(0,a.pending?.cost ?? 0),0));
   }
-  async claimFaucet() {
-    if (this.stopping || Date.now()<(this.state.faucet?.nextClaim ?? 0) || await this.freeCash()>=this.c.faucetBelow) return;
+  async refreshSol(report=false) {
+    this.canSpend=false;
+    const lamports=await this.rpc.getBalance(this.signer,{commitment:"confirmed",
+      minContextSlot:Math.max(0,...Object.values(this.state.accounts).map(a=>a.confirmedSlot ?? 0))});
+    this.canSpend=lamports>=0.1*LAMPORTS_PER_SOL;
+    if (report && lamports<0.3*LAMPORTS_PER_SOL) log("low_sol",{sol:lamports/LAMPORTS_PER_SOL});
+    return this.canSpend;
+  }
+  async claimFaucet(lowSol=false) {
+    if (this.stopping || Date.now()<(this.state.faucet?.nextClaim ?? 0) || (!lowSol && await this.freeCash()>=this.c.faucetBelow)) return;
     if (this.c.dry) {log("dry_run",{action:"claim devnet faucet"});return;}
     const lastClaim=Date.now(), nextClaim=lastClaim+61*60_000;
     // Reserve the attempt before POST so a crash or unknown response cannot trigger an extra claim.

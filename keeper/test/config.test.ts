@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { config, externalKeyPath, root } from "../src/config.ts";
 import { Keypair, Connection } from "@solana/web3.js";
@@ -19,6 +20,12 @@ test("devnet defaults and mandatory RPC/mint checks",()=>{
   assert.throws(()=>config({USDC_MINT:"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"}),/mUSDC/);
   for (const env of [{DRY_RUN:"1"},{MAX_TRADE_USDC:"NaN"},{MAX_TRADE_USDC:"-1"},{ALIGN_MAX_USDC:"0.0000001"}])
     assert.throws(()=>config(env));
+});
+test("published keeper name is Mirror Markets and the legacy wallet default is preserved",()=>{
+  const pkg=JSON.parse(readFileSync(join(root,"keeper","package.json"),"utf8"));
+  const readme=readFileSync(join(root,"keeper","README.md"),"utf8");
+  assert.equal(pkg.name,"mirror-markets-keeper");assert.match(readme,/^# Mirror Markets\r?\n/);
+  assert.match(readme,/Mirror Markets mirrors Polymarket/);assert.match(config({}).keypair,/\.pricekeeper-devnet\.keypair\.json$/);
 });
 test("existing files and new wallet destinations must be outside the repository",()=>{
   assert.throws(()=>externalKeyPath(join(root,"PLAN.md")),/outside/);

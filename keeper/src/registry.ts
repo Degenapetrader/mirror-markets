@@ -16,6 +16,7 @@ export async function atomicJson(path: string, value: unknown) {
 }
 export class Registry {
   entries: Entry[] = [];
+  onChange?:()=>void;
   private publish?: (memo:StatusMemo)=>Promise<void>;
   constructor(path: string, dry: boolean, publish?: (memo:StatusMemo)=>Promise<void>) {
     this.path = path; this.dry = dry; this.publish=publish;
@@ -34,6 +35,7 @@ export class Registry {
       if (entries === this.entries) return;
       if (!this.dry) await atomicJson(this.path, entries);
       this.entries = entries;
+      this.onChange?.();
     });
     this.pending = write.catch(() => {});
     return write;

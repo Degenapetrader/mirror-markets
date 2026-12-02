@@ -107,7 +107,7 @@ export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: 
       try {
         const p=parse();
         const unchanged=previous && "mid" in previous && previous.time===time && previous.bid===p.bid && previous.ask===p.ask;
-        cache.set(token,{...p,checkedAt:unchanged ? previous.checkedAt : p.observedAt});
+        cache.set(token,{...p,checkedAt:unchanged ? previous.checkedAt ?? p.observedAt : p.observedAt});
       } catch { cache.set(token,previous && !("mid" in previous) ? {...previous,time} : {time}); }
     }
     if (e.event_type === "book") update(e.asset_id, () => parseBook(e));
@@ -165,7 +165,7 @@ export class Polymarket {
     ws.on("message", data => {
       if (data.toString() === "PONG") {
         const observedAt=Date.now();
-        for (const [token,b] of this.cache) if ("mid" in b) this.cache.set(token,{...b,observedAt});
+        for (const [token,b] of this.cache) if ("mid" in b && b.checkedAt!==undefined) this.cache.set(token,{...b,observedAt});
         return;
       }
       try { updateBooks(this.cache, JSON.parse(data.toString()),this.tokens); this.backoff = 1000; }
@@ -209,15 +209,23 @@ export class Polymarket {
     const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
     if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
     if (latest && latest.time > time) {
-      if ("mid" in latest) return latest;
+      if ("mid" in latest && latest.checkedAt!==undefined) return latest;
       throw new Error("REST book predates invalidation");
     }
     const subscribed=this.tokens.has(token);
     const checkedAt=latest?.checkedAt;
     if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
     const p=parseBook(book);
-    if (subscribed && checkedAt!==undefined) this.cache.set(token,{...p,checkedAt:p.observedAt});
+    if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
     return p;
+  }
+  cached(token:string) {
+    const b=this.cache.get(token);
+    if (!b || !("mid" in b) || (b.checkedAt!==undefined && Date.now()-b.checkedAt>=this.c.staleSecs*500))
+      throw new Error("Book awaiting validation");
+    const reason=quality(b,this.c);
+    if (reason) throw new Error(reason);
+    return b;
   }
   async usable(token: string) {
     const p = await this.price(token);

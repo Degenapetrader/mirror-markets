@@ -1,0 +1,151 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import https from "node:https";
+import { EventEmitter } from "node:events";
+import { mkdtemp,readFile,rm,writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createRequire } from "node:module";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Connection,Keypair,PublicKey,Transaction } from "@solana/web3.js";
+import WebSocket from "ws";
+import { Chain,log } from "../src/chain.ts";
+import { config,root } from "../src/config.ts";
+import { FastPath } from "../src/fast.ts";
+import { Polymarket,updateBooks,parseMarket } from "../src/polymarket.ts";
+import { Registry } from "../src/registry.ts";
+import { track } from "../src/main.ts";
+import { action } from "../src/memo.ts";
+import { sizeTrade } from "../src/sizing.ts";
+const {bn}:typeof import("@pm-amm/sdk")=createRequire(import.meta.url)("@pm-amm/sdk");
+async function until(ok:()=>boolean) {
+  const limit=Date.now()+3000;
+  while (!ok() && Date.now()<limit) await sleep(5);
+  assert.ok(ok(),"timed out waiting for keeper event");
+}
+test("WS endpoint follows verified devnet host rules and URL queries are redacted",t=>{
+  const rpc="https://devnet.example.net/rpc?api-key=privateTestValue";
+  assert.equal(config({RPC_URL:rpc}).ws,rpc.replace("https:","wss:"));
+  assert.equal(config({}).fast,true);assert.equal(config({FAST_PATH:"false"}).fast,false);
+  assert.doesNotThrow(()=>config({RPC_URL:rpc,WS_URL:"wss://other-devnet.example.net/ws"}));
+  for (const WS_URL of ["wss://mainnet.example.net/devnet","https://devnet.example.net","ws://devnet.example.net",
+    "wss://api.devnet.solana.com.evil.example","wss://name:pass@devnet.example.net"])
+    assert.throws(()=>config({RPC_URL:rpc,WS_URL}),/WS_URL/);
+  assert.throws(()=>config({FAST_PATH:"yes"}),/FAST_PATH/);
+  const rows:string[]=[];
+  t.mock.method(console,"log",(s:string)=>rows.push(s));
+  log("fast_skip",{m:"test",reason:"RPC "+rpc+" WS "+rpc.replace("https:","wss:")});
+  assert.doesNotMatch(rows[0],/api-key|privateTestValue/);
+  const c=config({}),ch=new Chain(c,Keypair.generate());
+  assert.throws(()=>new FastPath(ch,new Polymarket(c),new Registry("",true)).start(),/genesis/);
+});
+for (const outcome of ["confirmed","expired"] as const) test("processed push, shared lock, "+outcome+" reconciliation and loop fallback",async t=>{
+  const dir=await mkdtemp(join(root,"keeper","test-push-")),file=join(dir,"journal.json");
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const c=config({}),ch=new Chain(c,Keypair.generate(),file),pm=new Polymarket(c),r=new Registry("",true);
+  const key=ch.client.marketPda(11),m=key.toBase58(), token="101", now=Math.floor(Date.now()/1000);
+  const g=outcome==="expired" ? ch.client.groupPda(12).toBase58() : null, sibling=ch.client.marketPda(13).toBase58();
+  r.entries=[{v:1,k:"mirror",m,g,label:"Push fixture",pm:{slug:"fixture",cond:"cond",token},status:"tracking"}];
+  if (g) r.entries.push({...r.entries[0],m:sibling,pm:{slug:"other",cond:"other",token:"103"}});
+  await writeFile(file,JSON.stringify({wallet:ch.signer.toBase58(),program:c.program,accounts:{[m]:{exposure:0,alignedSpend:0}}}));
+  t.mock.method(Connection.prototype,"getGenesisHash",async()=>"fixture-devnet");
+  await ch.load(true);
+  const rows:Record<string,any>[]=[];
+  t.mock.method(console,"log",(v:string)=>rows.push(JSON.parse(v)));
+  t.mock.method(https,"request",()=>Object.assign(new EventEmitter(),{end(){}}));
+  const subscriptions:Record<string,any>[]=[];
+  t.mock.method(WebSocket.prototype,"send",(data:string)=>subscriptions.push(JSON.parse(data)));
+  t.mock.method(WebSocket.prototype,"terminate",function(this:WebSocket){this.emit("close");});
+  let blockhash=Keypair.generate().publicKey.toBase58(), finished=false, balanceReads=0;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:90},value:{blockhash,lastValidBlockHeight:200}});
+  ch.rpc.getBalance=async()=>1e9;
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:200},value:[finished && outcome==="confirmed" ?
+    {confirmationStatus:"confirmed",slot:101,confirmations:1,err:null} : null]});
+  ch.rpc.getEpochInfo=async()=>({absoluteSlot:190,blockHeight:finished ? 201 : 100,epoch:0,slotIndex:0,slotsInEpoch:300});
+  ch.rpc.getFirstAvailableBlock=async()=>0;
+  ch.balances=async(k,s=ch.confirmationSlot(m))=>{
+    balanceReads++;
+    const b={yes:0,no:0,usdc:25e6};ch.onBalances?.(k.toBase58(),b,s);return b;
+  };
+  const fixed=(n:number)=>bn(BigInt(Math.round(n*2**48)));
+  const pool={authority:ch.signer,collateralMint:ch.client.collateralMint,group:g ? new PublicKey(g) : PublicKey.default,marketId:bn(11),
+    yesMint:ch.client.yesMint(key),noMint:ch.client.noMint(key),vault:key,startTs:bn(now),endTs:bn(now+10000),
+    lZero:fixed(20e6/100),reserveYes:fixed(20e6/Math.sqrt(2*Math.PI)),reserveNo:fixed(20e6/Math.sqrt(2*Math.PI)),
+    lastAccrualTs:bn(now),cumYesPerShare:bn(0),cumNoPerShare:bn(0),totalYesDistributed:bn(0),totalNoDistributed:bn(0),
+    totalLpShares:bn(1),resolved:false,winningSide:0,bump:0,name:Array(64).fill(0),initialPriceBps:5000,
+    unclaimedExcessYes:bn(0),unclaimedExcessNo:bn(0)};
+  const coder=ch.client.program.coder.accounts;
+  const data=(await coder.encode("market",pool)).toString("base64");
+  const feed=new FastPath(ch,pm,r);
+  t.after(()=>{ch.stopping=true;feed.close();});
+  feed.start();
+  const socket=feed["socket"]!;
+  Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});
+  socket.emit("open");assert.deepEqual(subscriptions,r.entries.map((e,i)=>({jsonrpc:"2.0",method:"accountSubscribe",id:i+1,
+    params:[e.m,{commitment:"processed",encoding:"base64"}]})));
+  const frame=(v:unknown)=>socket.emit("message",Buffer.from(JSON.stringify(v)),false);
+  frame({id:1,result:42});
+  if (g) frame({id:2,result:43});
+  const notice=(slot:number)=>frame({method:"accountNotification",params:{subscription:42,result:{
+    context:{slot},value:{owner:c.program,data:[data,"base64"]}}}});
+  const book=(mid:number,id=token)=>updateBooks(pm["cache"],{event_type:"price_change",timestamp:Date.now(),
+    price_changes:[{asset_id:id,best_bid:mid-.01,best_ask:mid+.01}]});
+  if (g) {book(.4,"103");feed.source(sibling,true);feed.pool(sibling,pool);}
+  book(.62);feed.source(m,true);await ch.balances(key);await ch.refreshSol();
+  const sends:Transaction[]=[];
+  let release!:()=>void;
+  const submitted=new Promise<void>(resolve=>{release=resolve;});
+  ch.rpc.sendRawTransaction=async(bytes,options)=>{
+    const tx=Transaction.from(bytes);assert.ok(tx.verifySignatures());
+    const pending=JSON.parse(await readFile(file,"utf8")).accounts[m].pending;
+    assert.ok(pending.cost>0 && pending.signature);
+    assert.deepEqual(options,{skipPreflight:true,maxRetries:2});sends.push(tx);
+    if (sends.length===1) {
+      await submitted;
+      if (outcome==="expired") throw new Error("429 at https://devnet.example/rpc?api-key=privateTestValue");
+    }
+    return pending.signature;
+  };
+  notice(100);notice(100);notice(99);
+  await until(()=>sends.length===1);
+  await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/in flight/);
+  release();
+  await until(()=>sends.length===1 && !ch.sending.has(m));
+  assert.equal(balanceReads,1);
+  const tx=sends[0], memo=JSON.parse(tx.instructions.at(-1)!.data.toString());
+  assert.equal(memo.ref,.62);assert.equal(memo.k,"trade");
+  const target=g ? .62/1.02 : .62;
+  if (g) assert.match(memo.why,/raw ref sum 1.0200, normalized sum 1.0000, normalized target 0.6078/);
+  const timing=ch.account(m).pending!.fast!;
+  const floor=Number(tx.instructions.at(-2)!.data.readBigUInt64LE(tx.instructions.at(-2)!.data.length-8));
+  assert.ok([timing.receivedAt,timing.decidedAt].some(at=>sizeTrade(pool,target,{yes:0,no:0,usdc:25e6,exposure:0},
+    c,Math.floor(at/1000)).trade?.minOutput===floor));
+  assert.equal(rows.filter(l=>l.event==="fast_skip").length,1);
+  await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/pending/);
+  book(.72);notice(102);notice(102);assert.equal(sends.length,1);
+  finished=true;blockhash=Keypair.generate().publicKey.toBase58();
+  await ch.ready(m);finished=false;
+  await until(()=>sends.length===2 && !ch.sending.has(m));
+  assert.equal(JSON.parse(sends[1].instructions.at(-1)!.data.toString()).ref,.72);
+  const record=rows.find(l=>l.event==="fast_trade")!;
+  assert.equal(record.triggerSlot,100);assert.equal(record.landingSlot,outcome==="confirmed"?101:null);
+  assert.equal(record.slotsToLand,outcome==="confirmed"?1:null);
+  assert.ok(record.receivedAt<=record.decidedAt && record.decidedAt<=record.sentAt);
+  assert.ok(feed.recent(m));socket.emit("close");assert.equal(feed.recent(m),false);
+  // The production slow-loop entry point still prices and submits during the outage.
+  finished=true;await ch.ready(m);
+  if (g) {
+    await r.status([sibling],"manual","fixture status change");
+    const next=feed["socket"]!;
+    assert.notEqual(next,socket); next.emit("open");
+    assert.equal(subscriptions.length,3);assert.equal(subscriptions[2].params[0],m);
+    return;
+  }
+  ch.market=async()=>pool;ch.lp=async()=>null;
+  pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"cond",outcomes:["Yes","No"],
+    clobTokenIds:[token,"102"],closed:false,endDate:new Date((now+10000)*1000).toISOString()});
+  pm.usable=async()=>pm.cached(token);
+  let slow=0;ch.send=async(memo,_,opts)=>{if(memo.k==="trade"){assert.ok(await opts?.prepareSwap?.());slow++;}return 200;};
+  await track(ch,pm,r,feed);assert.equal(slow,1);
+  await until(()=>!!feed["socket"] && feed["socket"]!==socket);
+  feed["socket"]!.emit("open");assert.equal(subscriptions.length,2);
+});

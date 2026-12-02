@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRequire } from "node:module";
-import { Keypair, SendTransactionError, Transaction } from "@solana/web3.js";
+import { Connection, Keypair, SendTransactionError, Transaction } from "@solana/web3.js";
 import type { LpPositionAccount } from "@pm-amm/sdk";
 import { Chain } from "../src/chain.ts";
 import { action } from "../src/memo.ts";
@@ -27,6 +27,47 @@ async function setup(t: import("node:test").TestContext,dry = false) {
     blockhash:ch.client.marketPda(++height).toBase58(),lastValidBlockHeight:100}});
   return {ch,key,c,dir,file,m,buy,ixs};
 }
+test("push copies use identical signed bytes, drop wrong-genesis endpoints and isolate extra send failures",{timeout:5000},async t=>{
+  const {ch,c,m,buy,ixs}=await setup(t);
+  const valid="https://relay.example/rpc?api-key=privateFixture", wrong="https://wrong.example/rpc?api-key=privateFixture";
+  assert.deepEqual(c.sendUrls,[]);
+  assert.deepEqual(config({RPC_URL:"https://devnet.example"}).sendUrls,[c.rpc]);
+  assert.deepEqual(config({RPC_URL:"https://devnet.example",SEND_URLS:""}).sendUrls,[]);
+  c.sendUrls=config({SEND_URLS:valid+", "+wrong}).sendUrls;
+  const logs:string[]=[], checked:string[]=[], copies:Buffer[]=[];
+  t.mock.method(console,"log",(line:string)=>logs.push(line));
+  t.mock.method(Connection.prototype,"getGenesisHash",async function(this:Connection){
+    checked.push(this.rpcEndpoint);return this.rpcEndpoint===wrong ? "other cluster" : "fixture devnet";
+  });
+  await ch.load(true);
+  assert.ok(checked.includes(valid) && checked.includes(wrong));
+  assert.ok(logs.some(l=>l.includes("send_endpoint_dropped") && l.includes("wrong.example")));
+  let releasePrimary!:()=>void, failCopy!:(error:Error)=>void, started!:()=>void;
+  const primaryGate=new Promise<void>(resolve=>{releasePrimary=resolve;});
+  const copyStarted=new Promise<void>(resolve=>{started=resolve;});
+  const copyResult=new Promise<string>((_,reject)=>{failCopy=reject;});
+  const extras:string[]=[];
+  t.mock.method(Connection.prototype,"sendRawTransaction",function(this:Connection,bytes:Uint8Array,options:unknown){
+    extras.push(this.rpcEndpoint);copies.push(Buffer.from(bytes));assert.deepEqual(options,{skipPreflight:true,maxRetries:2});
+    started();return copyResult;
+  });
+  let primary:Buffer|undefined;
+  ch.rpc.sendRawTransaction=async bytes=>{primary=Buffer.from(bytes);await primaryGate;return ch.account(buy.m).pending!.signature;};
+  const hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+  const send=ch.send(buy,ixs,{cost:100,fast:{hash,timing:{triggerSlot:1,receivedAt:Date.now(),decidedAt:Date.now()},availableCash:()=>100}});
+  await copyStarted;
+  assert.deepEqual(extras,[valid]);assert.deepEqual(copies[0],primary);assert.ok(Transaction.from(copies[0]).verifySignatures());
+  releasePrimary();await send;
+  const signature=ch.account(buy.m).pending!.signature;
+  failCopy(new Error("429 from "+valid));await new Promise<void>(resolve=>setImmediate(resolve));
+  assert.ok(logs.some(l=>l.includes("extra_send_error") && l.includes(signature)));
+  assert.doesNotMatch(logs.join("\n"),/privateFixture|api-key/);
+  ch.rpc.getSignatureStatuses=async signatures=>{
+    assert.equal(signatures.length,1);return {context:{slot:3},value:[{slot:3,confirmationStatus:"confirmed",confirmations:1,err:null}]};
+  };
+  await ch.ready(m.toBase58());assert.equal(ch.account(buy.m).exposure,100);
+  await ch.send(buy,ixs,{cost:100});assert.deepEqual(extras,[valid]);
+});
 test("ambiguous send reserves the spend across restart until confirmed, without resubmission",async t=>{
   const {ch,key,c,file,m,buy,ixs} = await setup(t);
   let sends = 0;

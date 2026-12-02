@@ -1,0 +1,229 @@
+import WebSocket from "ws";
+import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import type { MarketAccount } from "@pm-amm/sdk";
+import { Chain, log, message } from "./chain.ts";
+import { action } from "./memo.ts";
+import { Polymarket } from "./polymarket.ts";
+import type { Registry } from "./registry.ts";
+import { sizeTrade } from "./sizing.ts";
+import { marketState } from "../../shared/quote.ts";
+
+type Notice={slot:number;at:number;pool:MarketAccount};
+type Tracked={key:PublicKey;atas:TransactionInstruction[];slot:number;latest?:Notice;slowPool?:MarketAccount;
+  openAt?:number;handledAt?:number;skipAt?:number;queued?:boolean;landed?:number;
+  inventory?:{yes:number;no:number;at:number;slot:number}};
+
+export class FastPath {
+  private ch:Chain;
+  private pm:Polymarket;
+  private registry:Registry;
+  private tracked=new Map<string,Tracked>();
+  private socket?:WebSocket;
+  private reconnect?:NodeJS.Timeout;
+  private timer?:NodeJS.Timeout;
+  private backoff=1000;
+  private refreshing=false;
+  private reconciling=new Set<string>();
+  private hash?:{at:number;value:Awaited<ReturnType<Chain["rpc"]["getLatestBlockhashAndContext"]>>};
+  private cash?:{usdc:number;slot:number;at:number};
+  constructor(ch:Chain,pm:Polymarket,registry:Registry) {
+    this.ch=ch;this.pm=pm;this.registry=registry;
+  }
+  start() {
+    const ch=this.ch;
+    if (!ch.devnetVerified) throw new Error("Push feed requires verified devnet genesis");
+    ch.onBalances=(m,b,slot)=>{
+      const at=Date.now(), track=this.tracked.get(m);
+      if (track && slot>=(track.inventory?.slot ?? 0)) track.inventory={yes:b.yes,no:b.no,at,slot};
+      if (slot>=(this.cash?.slot ?? 0)) this.cash={usdc:b.usdc,at,slot};
+    };
+    ch.onUnlock=m=>{
+      if (ch.fastPending().includes(m)) this.reconcile(m);
+      else this.resume(m);
+    };
+    ch.onFinished=(m,slot,landed)=>{
+      const t=this.tracked.get(m);
+      if (t && landed) t.landed=Math.max(t.landed ?? 0,slot);
+      if (t?.latest) t.queued=true;
+      void Promise.all([ch.balances(new PublicKey(m),slot),ch.refreshSol()]).then(()=>this.resume(m))
+        .catch(e=>this.skip(m,message(e)));
+    };
+    this.registry.onChange=()=>this.sync();
+    this.sync(); void this.refresh();
+    this.timer=setInterval(()=>{void this.refresh();},2000);
+  }
+  private async refresh() {
+    for (const m of this.ch.fastPending()) this.reconcile(m);
+    for (const [m,t] of this.tracked) if (t.queued && this.ch.account(m).pending) this.reconcile(m);
+    if (this.refreshing || this.ch.stopping) return;
+    this.refreshing=true;
+    try {
+      const value=await this.ch.rpc.getLatestBlockhashAndContext("confirmed");
+      this.hash={value,at:Date.now()};
+      for (const m of this.tracked.keys()) this.resume(m);
+    } catch (error) { for (const m of this.tracked.keys()) this.skip(m,message(error)); }
+    finally {this.refreshing=false;}
+  }
+  private reconcile(m:string) {
+    if (this.ch.sending.has(m) || this.reconciling.has(m) || this.ch.stopping) return;
+    this.reconciling.add(m);
+    void this.ch.ready(m).catch(e=>this.skip(m,message(e))).finally(()=>this.reconciling.delete(m));
+  }
+  private resume(m:string) {
+    const t=this.tracked.get(m);
+    if (t?.queued && t.latest && !this.ch.sending.has(m) && !this.ch.account(m).pending &&
+        (t.inventory?.slot ?? -1)>=this.ch.confirmationSlot(m)) {
+      t.queued=false; void this.decide(m,t,t.latest);
+    }
+  }
+  source(m:string,open:boolean) {
+    const t=this.tracked.get(m);
+    if (t) t.openAt=open ? Date.now() : undefined;
+  }
+  pool(m:string,pool:MarketAccount) {
+    const t=this.tracked.get(m);
+    if (t) t.slowPool=pool;
+  }
+  recent(m:string) {
+    const at=this.tracked.get(m)?.handledAt;
+    return this.socket?.readyState===WebSocket.OPEN && at!==undefined && Date.now()-at<this.ch.c.loopSecs*1000;
+  }
+  private skip(m:string,reason:string) {
+    const t=this.tracked.get(m), at=Date.now();
+    if (!t || (t.skipAt!==undefined && at-t.skipAt<30000)) return;
+    t.skipAt=at; log("fast_skip",{m,reason});
+  }
+  private sync() {
+    const entries=this.registry.entries.filter(e=>e.status==="tracking");
+    if (entries.length===this.tracked.size && entries.every(e=>this.tracked.has(e.m))) return;
+    for (const m of this.tracked.keys()) if (!entries.some(e=>e.m===m)) this.tracked.delete(m);
+    for (const e of entries) if (!this.tracked.has(e.m)) {
+      const key=new PublicKey(e.m);
+      this.tracked.set(e.m,{key,atas:this.ch.atas(key,true),slot:-1,landed:this.ch.confirmationSlot(e.m)});
+    }
+    this.disconnect(); this.connect();
+  }
+  private disconnect() {
+    clearTimeout(this.reconnect);
+    const ws=this.socket; this.socket=undefined; ws?.terminate();
+    for (const t of this.tracked.values()) {t.latest=undefined;t.handledAt=undefined;t.queued=false;}
+  }
+  private connect() {
+    if (this.ch.stopping || !this.tracked.size) return;
+    const ws=new WebSocket(this.ch.c.ws,{handshakeTimeout:20_000});
+    this.socket=ws;
+    const requests=new Map<number,string>(),subscriptions=new Map<number,string>();
+    ws.on("open",()=>{
+      if (ws!==this.socket) return;
+      for (const m of this.tracked.keys()) {
+        const id=requests.size+1; requests.set(id,m);
+        ws.send(JSON.stringify({jsonrpc:"2.0",id,method:"accountSubscribe",params:[m,{commitment:"processed",encoding:"base64"}]}));
+      }
+    });
+    ws.on("message",data=>{
+      if (ws!==this.socket) return;
+      try {
+        const msg=JSON.parse(data.toString());
+        if (requests.has(msg.id)) {
+          if (!Number.isSafeInteger(msg.result)) {ws.terminate();return;}
+          subscriptions.set(msg.result,requests.get(msg.id)!);requests.delete(msg.id);
+          if (!requests.size) this.backoff=1000;
+        } else if (msg.method==="accountNotification") {
+          const m=subscriptions.get(msg.params.subscription);
+          if (m) this.notice(m,msg.params.result);
+        }
+      } catch { /* An invalid frame cannot authorize a trade. */ }
+    });
+    ws.on("error",()=>ws.terminate());
+    ws.on("close",()=>{
+      if (ws!==this.socket) return;
+      this.socket=undefined;
+      for (const [m,t] of this.tracked) {t.latest=undefined;t.handledAt=undefined;t.queued=false;this.skip(m,"push feed disconnected");}
+      if (!this.ch.stopping) {
+        this.reconnect=setTimeout(()=>this.connect(),this.backoff);
+        this.backoff=Math.min(30_000,this.backoff*2);
+      }
+    });
+  }
+  private notice(m:string,result:{context:{slot:number};value:{owner:string;data:[string,string]}}) {
+    const t=this.tracked.get(m)!, at=Date.now(),slot=result.context.slot;
+    if (!Number.isSafeInteger(slot) || slot<=t.slot) {this.skip(m,"old or duplicate slot");return;}
+    try {
+      if (result.value.owner!==this.ch.c.program || result.value.data[1]!=="base64") throw new Error("Unexpected market account owner or encoding");
+      const pool=this.ch.client.program.coder.accounts.decode<MarketAccount>("market",Buffer.from(result.value.data[0],"base64"));
+      const e=this.registry.entries.find(e=>e.m===m && e.status==="tracking");
+      if (!e || !pool.authority.equals(this.ch.signer) || !pool.collateralMint.equals(this.ch.client.collateralMint) ||
+          !pool.group.equals(e.g ? new PublicKey(e.g) : PublicKey.default)) throw new Error("Unexpected tracking market");
+      t.slot=slot;t.handledAt=undefined;t.latest={slot,at,pool};void this.decide(m,t,t.latest);
+    } catch (error) {t.latest=undefined;t.handledAt=undefined;this.skip(m,message(error));}
+  }
+  private availableCash() {
+    const c=this.cash;
+    return c && c.slot>=this.ch.walletSlot() && Date.now()-c.at<=this.ch.c.staleSecs*1000 &&
+      this.ch.canSpend && this.ch.solSlot>=this.ch.walletSlot() && Date.now()-this.ch.solAt<=this.ch.c.staleSecs*1000 ?
+      Math.max(0,c.usdc-this.ch.reservedCash()) : 0;
+  }
+  private async decide(m:string,t:Tracked,n:Notice) {
+    const ch=this.ch,c=ch.c;
+    try {
+      if (ch.stopping || t.latest!==n || this.socket?.readyState!==WebSocket.OPEN) return;
+      const budget=ch.account(m);
+      if (ch.sending.has(m) || budget.pending) {t.queued=true;this.skip(m,"market transaction pending");return;}
+      t.queued=false;
+      const inv=t.inventory, hash=this.hash;
+      if (!inv || inv.slot<ch.confirmationSlot(m) || Date.now()-inv.at>c.staleSecs*1000) throw new Error("Inventory awaiting refresh");
+      if (!hash || Date.now()-hash.at>4000) throw new Error("Blockhash awaiting refresh");
+      const e=this.registry.entries.find(e=>e.m===m)!;
+      const legs=e.g ? this.registry.entries.filter(l=>l.g===e.g) : [e];
+      const books=legs.map(l=>this.pm.cached(l.pm.token)), index=legs.indexOf(e);
+      const sum=books.reduce((s,b)=>s+b.mid,0),raw=books[index].mid,target=e.g ? raw/sum : raw;
+      const check=()=>{
+        if (t.latest!==n || this.socket?.readyState!==WebSocket.OPEN || ch.stopping ||
+            n.slot<=(t.landed ?? -1) || Date.now()-hash.at>4000)
+          throw new Error("Push snapshot superseded or expired");
+        for (const [i,l] of legs.entries()) {
+          const at=this.tracked.get(l.m)?.openAt, current=this.pm.cached(l.pm.token);
+          if (!at || Date.now()-at>c.staleSecs*1000 || l.status!=="tracking" || l.statusMemo ||
+              !this.registry.entries.some(r=>r.m===l.m && r.status==="tracking" && !r.statusMemo)) throw new Error("Market source awaiting validation");
+          if (current.bid!==books[i].bid || current.ask!==books[i].ask || current.time<books[i].time) throw new Error("Contributing book changed before submission");
+        }
+      };
+      check();
+      const {trade,reason}=sizeTrade(n.pool,target,{yes:inv.yes,no:inv.no,usdc:this.availableCash(),exposure:budget.exposure},c,Math.floor(Date.now()/1000));
+      if (!trade) {
+        if (reason!=="inventory or cap exhausted" || this.availableCash()>0) t.handledAt=n.at;
+        this.skip(m,reason);return;
+      }
+      const decidedAt=Date.now();
+      let why=reason as string;
+      if (e.g) {
+        const total=legs.reduce((s,l)=>{
+          const sibling=this.tracked.get(l.m),pool=sibling?.latest?.pool ?? sibling?.slowPool;
+          if (!pool || pool.resolved || marketState(pool).expired) throw new Error("Group pool awaiting refresh");
+          return s+marketState(pool).price;
+        },0);
+        why+=", group sum "+total.toFixed(4)+" -> "+(total-trade.pool+trade.quote.priceAfter).toFixed(4)+
+          ", raw ref sum "+sum.toFixed(4)+", normalized sum 1.0000, normalized target "+target.toFixed(4);
+      }
+      const memo=action("trade",m,why,raw,trade.pool,trade.quote.priceAfter);
+      const cost=trade.free ? 0 : trade.amountIn;
+      await ch.send(memo,[],{fast:{hash:hash.value,timing:{triggerSlot:n.slot,receivedAt:n.at,decidedAt},availableCash:()=>this.availableCash()},
+        prepareSwap:async()=>{
+          const ix=await ch.client.ix.swap({signer:ch.signer,creatorAuthority:ch.signer,market:t.key,
+            direction:trade.direction,amountIn:trade.amountIn,minOutput:trade.minOutput});
+          check();
+          return {memo,ixs:[...t.atas,ix],cost,align:0,validUntil:Math.min(n.pool.endTs.toNumber()*1000,...books.map(b=>b.observedAt+c.staleSecs*1000))};
+        },beforeSubmit:async()=>{check();if (cost && (!ch.canSpend || ch.solSlot<ch.walletSlot() ||
+          Date.now()-ch.solAt>c.staleSecs*1000)) throw new Error("SOL balance awaiting refresh");}});
+      t.handledAt=n.at;
+    } catch (error) {
+      t.handledAt=undefined;
+      if (message(error)==="Waiting for fresh signing blockhash") t.queued=true;
+      this.skip(m,message(error));
+    }
+  }
+  close() {
+    clearInterval(this.timer);this.disconnect();
+    this.registry.onChange=undefined;this.ch.onUnlock=undefined;this.ch.onFinished=undefined;this.ch.onBalances=undefined;
+  }
+}

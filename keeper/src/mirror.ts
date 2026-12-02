@@ -1,7 +1,7 @@
 import { capitalPhi, inversePhi, marketState } from "../../shared/quote.ts";
 import { createHash } from "node:crypto";
 import { PACKET_DATA_SIZE, PublicKey } from "@solana/web3.js";
-import { buildTransaction, Chain, log, message } from "./chain.ts";
+import { buildTransaction, Chain, decodeName, log, message } from "./chain.ts";
 import { action, shortName, type Mapping, type Entry } from "./memo.ts";
 import { Polymarket, dailySlugs, type PMMarket } from "./polymarket.ts";
 import { Registry, readJson } from "./registry.ts";
@@ -15,29 +15,49 @@ function eligible(p: PMMarket) {
 }
 export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Registry) {
   const client = ch.client, authority = ch.signer;
-  async function plan(p: PMMarket, ref: number, group?: NonNullable<Entry["opening"]>["group"]): Promise<Entry> {
+  async function plan(p: PMMarket, group?: NonNullable<Entry["opening"]>["group"]): Promise<Entry> {
     const g = group ? client.groupPda(id(authority.toBase58(),"group",group.slug)).toBase58() : null;
     const marketId = id(authority.toBase58(),g ?? "",p.cond), m = client.marketPda(marketId).toBase58();
-    const mapping: Mapping = {v:1,k:"mirror",m,pm:{slug:p.slug,token:p.token,cond:p.cond},g,label:shortName(p.label)};
-    await fitLabel(mapping,marketId,p.end);
+    await ch.ready(m);
+    const existing=await ch.market(new PublicKey(m));
+    if (existing && (existing.endTs.toNumber()!==p.end || (!existing.group.equals(PublicKey.default) && existing.group.toBase58()!==g)))
+      throw new Error("Existing market mapping mismatch");
+    const mapping: Mapping = {v:1,k:"mirror",m,pm:{slug:p.slug,token:p.token,cond:p.cond},g,
+      label:existing ? decodeName(existing.name) : shortName(p.label)};
+    let ref: number;
+    // Group opening memos use a raw reference. A recovered standalone seed obtains its own fresh book.
+    if (existing) ref=group ? (await pm.usable(p.token)).mid : (existing.initialPriceBps || 5000)/10000;
+    else {
+      if (ch.c.seed+(group ? ch.c.openSeed : 0)>ch.c.maxExposure) throw new Error("Opening deposits exceed exposure cap");
+      eligible(p);
+      ref=(await pm.usable(p.token)).mid;
+      await fitOpening(mapping,marketId,p.end,ref,group?.count);
+    }
     return {...mapping,status:"opening",opening:{end:p.end,ref,group}};
   }
-  async function fitLabel(mapping:Mapping,marketId:bigint,end:number) {
-    const m=mapping.m, seed=mapping.g===null
-      ? await client.ix.depositLiquidity({signer:authority,market:new PublicKey(m),amount:ch.c.seed}) : undefined;
-    for (;;) {
-      let excess = Buffer.byteLength(JSON.stringify(mapping))-566;
-      if (excess <= 0) {
-        const ix = await client.ix.initializeMarket({authority,marketId,endTs:end,name:mapping.label,initialPriceBps:5000});
-        const tx = buildTransaction(authority,seed ? [ix,seed] : [ix],
-          [mapping,action("create",m,seed ? "open and seed mirror" : "open mirror",.9999,.9999,.9999)]);
-        tx.recentBlockhash = PublicKey.default.toBase58();
-        excess = tx.compileMessage().serialize().length+65-PACKET_DATA_SIZE;
+  async function fitOpening(mapping:Mapping,marketId:bigint,end:number,ref:number,legCount?:number) {
+    const bps=legCount ? Math.floor(10000/legCount) : Math.max(100,Math.min(9900,Math.round(ref*10000)));
+    const price=bps/10000, label=mapping.label;
+    const seed=legCount ? undefined : await client.ix.depositLiquidity({signer:authority,market:new PublicKey(mapping.m),amount:ch.c.seed});
+    for (const deposit of seed ? [seed,undefined] : [undefined]) {
+      mapping.label=label;
+      const memo=action("create",mapping.m,deposit ? "open and seed mirror" : "open mirror",ref,price,price);
+      while (mapping.label) {
+        let excess=Buffer.byteLength(JSON.stringify(mapping))-566;
+        if (excess<=0) {
+          const init=await client.ix.initializeMarket({authority,marketId,endTs:end,name:mapping.label,initialPriceBps:bps});
+          const ixs=deposit ? [init,deposit] : [init];
+          const tx=buildTransaction(authority,ixs,[mapping,memo]);
+          tx.recentBlockhash=PublicKey.default.toBase58();
+          excess=tx.compileMessage().serialize().length+65-PACKET_DATA_SIZE;
+          if (excess<=0) return {memo,ixs,atomic:!!deposit};
+        }
+        const shorter=shortName(mapping.label,Buffer.byteLength(mapping.label)-Math.max(1,Math.ceil(excess/2)));
+        const first=Array.from(mapping.label)[0];
+        mapping.label=shorter || (mapping.label===first ? "" : first);
       }
-      if (excess <= 0) return;
-      mapping.label = shortName(mapping.label,Buffer.byteLength(mapping.label)-Math.max(1,Math.ceil(excess/2)));
-      if (!mapping.label) throw new Error("Mapping identifiers exceed creation packet budget");
     }
+    throw new Error("Mapping identifiers exceed creation packet budget");
   }
   async function resume(e: Entry, slots?: PublicKey[]) {
     const {opening,status,statusMemo,...mapping} = e;
@@ -62,15 +82,10 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     if (!existing) {
       if (end <= Math.floor(Date.now()/1000)+300) throw new Error("Market too near expiry");
       if (!ch.canSpend) return;
-      if (!group) {
-        // An older opening record can predate both the PDA and the combined packet budget.
-        await fitLabel(mapping,marketId,end);
-        if (mapping.label!==e.label) await registry.openingLabel(e.m,mapping.label);
-      }
-      const init=await client.ix.initializeMarket({authority,marketId,endTs:end,name:mapping.label,initialPriceBps:bps});
-      if (!group) {
-        const seed=await client.ix.depositLiquidity({signer:authority,market:key,amount:ch.c.seed});
-        await ch.send(action("create",e.m,"open and seed mirror",ref,price,price),[init,seed],{
+      const packet=await fitOpening(mapping,marketId,end,ref,group?.count);
+      if (mapping.label!==e.label) await registry.openingLabel(e.m,mapping.label);
+      if (packet.atomic) {
+        await ch.send(packet.memo,packet.ixs,{
           mapping,createsMarket:true,cost:ch.c.seed,expectedDeposit:ch.c.seed,beforeSubmit:async()=>{
             const source=await pm.market(e.pm.slug);
             eligible(source);
@@ -82,8 +97,12 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
         if (!ch.c.dry) await registry.status([e.m],"tracking","opening seed confirmed");
         return;
       }
-      await ch.send(action("create",e.m,"open mirror",ref,price,price),[init],{mapping,createsMarket:true});
-    } else ch.account(e.m);
+      await ch.send(packet.memo,packet.ixs,{mapping,createsMarket:true});
+    } else {
+      ch.account(e.m);
+      const label=decodeName(existing.name);
+      if (label!==e.label) await registry.openingLabel(e.m,label);
+    }
     const lp = existing && !expired ? await ch.lp(key) : null;
     const amount = group ? ch.c.openSeed : ch.c.seed;
     const deposited = lp?.collateralDeposited.toNumber() ?? 0;
@@ -151,9 +170,8 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
   async function binary(slug: string) {
     const p = await pm.market(slug);
     if (registry.entries.some(e => e.g === null && e.pm.cond === p.cond)) return;
-    if (ch.c.seed > ch.c.maxExposure) throw new Error("Seed exceeds exposure cap");
-    eligible(p);
-    const e = await plan(p,(await pm.usable(p.token)).mid);
+    const e = await plan(p);
+    if (!ch.canSpend || !await ch.refreshSol()) return;
     await registry.append(e);
     await resume(e);
   }
@@ -163,13 +181,11 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     if (records.some(e=>e.status==="opening")) return;
     const existing = await ch.group(key,ch.confirmationSlot(g,...records.map(e=>e.m)));
     if (existing && records.length===existing.legCount) return;
-    if (ch.c.seed + ch.c.openSeed > ch.c.maxExposure) throw new Error("Group deposits exceed exposure cap");
     const e = await pm.event(eventSlug);
     const legs = e.markets.sort((a,b) => a.cond < b.cond ? -1 : a.cond > b.cond ? 1 : 0);
     if (!Number.isInteger(maxLegs) || legs.length > maxLegs || legs.length < 2 || legs.length > 32 ||
         !legs.every(p => p.negRisk && p.end === legs[0].end) || new Set(legs.map(p => p.cond)).size !== legs.length)
       throw new Error("Group needs the complete mutually exclusive event with one expiry within maxLegs");
-    legs.forEach(eligible);
     if (existing && (existing.endTs.toNumber() !== legs[0].end || existing.legCount !== legs.length))
       throw new Error("Gamma group definition changed while opening");
     if (existing && legs.some((p,i) => {
@@ -177,9 +193,9 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       return !slot.equals(PublicKey.default) && !slot.equals(expected);
     }))
       throw new Error("Polymarket outcome no longer matches its attached group slot");
-    const refs = await Promise.all(legs.map(p => pm.usable(p.token)));
-    const recordsToOpen = await Promise.all(legs.map((p,index)=>plan(p,refs[index].mid,
+    const recordsToOpen = await Promise.all(legs.map((p,index)=>plan(p,
       {slug:eventSlug,name:shortName(e.name),index,count:legs.length})));
+    if (!ch.canSpend || !await ch.refreshSol()) return;
     await registry.append(...recordsToOpen);
     await resumeGroup(g);
   }

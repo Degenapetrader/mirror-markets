@@ -9,7 +9,8 @@ import { track } from "../src/main.ts";
 import { SendTransactionError, Keypair, PACKET_DATA_SIZE, PublicKey, Transaction } from "@solana/web3.js";
 import type { MarketAccount, GroupMarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { config, root } from "../src/config.ts";
-import { Chain } from "../src/chain.ts";
+import { action, type Mapping } from "../src/memo.ts";
+import { buildTransaction, Chain } from "../src/chain.ts";
 import { Registry } from "../src/registry.ts";
 import { Polymarket, parseMarket } from "../src/polymarket.ts";
 import { refreshMirrors } from "../src/mirror.ts";
@@ -138,6 +139,87 @@ test("atomic standalone opens and seeds at fresh odds and reconciles its single 
   restarted.send=async()=>assert.fail("duplicate create or deposit");
   await refreshMirrors(restarted,pm,r);assert.equal(r.entries[0].status,"tracking");
   assert.equal(restarted.account(r.entries[0].m).exposure,c.seed); assert.equal(restarted.account(r.entries[0].m).pending,undefined);
+});
+async function discovery(t:import("node:test").TestContext) {
+  const dir=await mkdtemp(join(root,"keeper","test-discovery-"));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});
+  const ch=new Chain(c,Keypair.generate(),join(dir,"journal.json")), pm=new Polymarket(c), end=Math.floor(Date.now()/1000)+3600;
+  const sources=(slug:string,cond=slug)=>parseMarket({slug,question:"X",conditionId:cond,clobTokenIds:["1".repeat(77),"2"],
+    outcomes:["Yes","No"],endDate:new Date(end*1000).toISOString(),negRisk:true,closed:false});
+  pm.market=async slug=>sources(slug);
+  pm.price=async()=>({mid:.5,bid:.499,ask:.501,time:Date.now()});
+  ch.market=async()=>null;ch.lp=async()=>null;ch.rpc.getBalance=async()=>1e9;
+  let hash=0;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:4},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
+  return {c,ch,pm,end,sources};
+}
+test("actual memo fits at the packet limit; one extra slug byte selects separate create and price-checked seed",async t=>{
+  for (const extra of [0,1]) {
+    const {c,ch,pm,end,sources}=await discovery(t), r=new Registry(c.registry,false);
+    const cond="0x"+"a".repeat(64),id=createHash("sha256").update(JSON.stringify([ch.signer.toBase58(),"",cond])).digest().readBigUInt64LE();
+    const key=ch.client.marketPda(id),m=key.toBase58();
+    const mapping:Mapping={v:1,k:"mirror",m,pm:{slug:"x",token:"1".repeat(77),cond},g:null,label:"X"};
+    const init=await ch.client.ix.initializeMarket({authority:ch.signer,marketId:id,endTs:end,name:"X",initialPriceBps:5000});
+    const seed=await ch.client.ix.depositLiquidity({signer:ch.signer,market:key,amount:c.seed});
+    const probe=buildTransaction(ch.signer,[init,seed],[mapping,action("create",m,"open and seed mirror",.5,.5,.5)]);
+    probe.recentBlockhash=PublicKey.default.toBase58();const slug="x".repeat(1+PACKET_DATA_SIZE-65-probe.compileMessage().serialize().length+extra);
+    await writeFile(c.mirrors,JSON.stringify({binary:[{slug}],daily:[],group:[]}));
+    pm.market=async()=>sources(slug,cond);
+    let mid=.5, created=false;
+    pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now()});
+    ch.market=async()=>created ? {name:[88],group:PublicKey.default,endTs:{toNumber:()=>end},initialPriceBps:5000,
+      lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount:null;
+    const sent:Transaction[]=[];
+    ch.rpc.sendRawTransaction=async bytes=>{
+      sent.push(Transaction.from(bytes));created=true;if(extra && sent.length===1) mid=.54;return "sig";
+    };
+    await refreshMirrors(ch,pm,r);
+    assert.equal(sent.length,1);
+    const instructions=(tx:Transaction)=>tx.instructions.filter(ix=>ix.programId.equals(ch.client.programId)).map(ix=>ix.data);
+    assert.deepEqual(instructions(sent[0]),extra ? [init.data]:[init.data,seed.data]);
+    assert.equal(JSON.parse(sent[0].instructions.at(-2)!.data.toString()).pm.slug,slug);
+    if (!extra) assert.equal(sent[0].serialize().length,PACKET_DATA_SIZE);
+    else {
+      assert.equal(r.entries[0].status,"opening");assert.equal(ch.account(m).exposure,0);
+      mid=.507;await refreshMirrors(ch,pm,r);assert.equal(sent.length,2);
+      assert.deepEqual(instructions(sent[1]),[seed.data]);assert.equal(JSON.parse(sent[1].instructions.at(-1)!.data.toString()).ref,mid);
+    }
+    assert.equal(r.entries[0].status,"tracking");assert.equal(ch.account(m).exposure,c.seed);
+  }
+});
+test("existing deterministic PDA recovers its stored UTF-8 label without sizing an initialization packet",async t=>{
+  const {c,ch,pm,end,sources}=await discovery(t),r=new Registry(c.registry,false),slug="long-".repeat(140);
+  await writeFile(c.mirrors,JSON.stringify({binary:[{slug}],daily:[],group:[]}));
+  pm.market=async()=>sources(slug,"condition");
+  const stored="Stored café",m=legacyOpening(ch,"condition",end,.5).m;
+  ch.market=async key=>{assert.equal(key.toBase58(),m);return {group:PublicKey.default,endTs:{toNumber:()=>end},
+    initialPriceBps:5500,name:[...Buffer.from(stored),0,0]} as MarketAccount;};
+  ch.lp=async()=>({collateralDeposited:{toNumber:()=>c.seed}} as LpPositionAccount);
+  let builds=0;ch.client.ix.initializeMarket=async()=>{builds++;throw new Error("unexpected sizing");};
+  pm.usable=async()=>assert.fail("funded market requires no new price");
+  await refreshMirrors(ch,pm,r);assert.equal(builds,0);assert.equal(r.entries.length,1);
+  assert.deepEqual([r.entries[0].m,r.entries[0].label,r.entries[0].status],[m,stored,"tracking"]);
+  assert.equal(ch.account(m).exposure,c.seed);
+});
+test("discovery rechecks SOL before binary, daily and group append and again before publishing opening",async t=>{
+  for (const kind of ["binary","daily","group","memo"]) {
+    const {c,ch,pm,sources}=await discovery(t);
+    const r=new Registry(c.registry,false,async memo=>{await ch.send(memo,[]);});
+    await writeFile(c.mirrors,JSON.stringify({binary:kind==="binary" || kind==="memo"?[{slug:"one"}]:[],
+      daily:kind==="daily"?[{asset:"BTC"}]:[],group:kind==="group"?[{eventSlug:"evt",maxLegs:2}]:[]}));
+    ch.group=async()=>null;pm.event=async()=>({slug:"evt",name:"event",markets:[sources("one"),sources("two")]});
+    let checks=0,sends=0;
+    ch.rpc.getBalance=async()=>++checks===1 && kind==="memo" ? 100_000_000 : 99_999_999;
+    ch.rpc.sendRawTransaction=async()=>{sends++;return "sig";};
+    await refreshMirrors(ch,pm,r);assert.equal(sends,0);
+    assert.equal(checks,kind==="memo"?2:1);assert.equal(r.entries.length,kind==="memo"?1:0);
+    if (kind==="memo") {
+      assert.equal(r.entries[0].statusMemo?.status,"opening");
+      ch.rpc.getBalance=async()=>100_000_000;await ch.refreshSol();await r.flush(r.entries[0].m);
+      assert.equal(sends,1);assert.equal(r.entries[0].statusMemo,undefined);
+    }
+  }
 });
 test("expired group attaches created slots without a deposit and settles only a complete header",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-expired-"));

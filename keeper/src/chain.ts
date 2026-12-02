@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 // SDK 0.2.0's ESM build imports BN as a named export of the CommonJS Anchor package.
 const sdk: typeof import("@pm-amm/sdk") = require("@pm-amm/sdk");
 const anchor: typeof import("@anchor-lang/core") = require("@anchor-lang/core");
+export const {decodeName}=sdk;
 export const log = (event: string, fields: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ time: new Date().toISOString(), event, ...fields }));
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -164,14 +165,15 @@ export class Chain {
     if (!this.c.dry && memo.k !== "create" && !(memo.k==="status" && (memo.status==="opening" || memo.status==="manual")) && !this.state.accounts[m])
       throw new Error("Missing keeper accounting for " + m);
     if (a.pending) throw new Error("Previous transaction pending");
+    const opens=options.createsMarket || (memo.k==="status" && memo.status==="opening");
     let previous = "";
     for (let attempt = 0; attempt < 2; attempt++) {
       if (this.stopping) throw new Error("Keeper stopping");
       // Recheck before each funded attempt: earlier creations in this loop can consume rent.
-      if (this.canSpend && (options.createsMarket || (options.cost ?? 0)>0 || options.prepareSwap)) {
+      if (this.canSpend && (opens || (options.cost ?? 0)>0 || options.prepareSwap)) {
         try { await this.refreshSol(); } catch (e) { log("sol_balance_error",{reason:message(e)}); }
       }
-      if (!this.canSpend && (options.createsMarket || (options.cost ?? 0)>0)) throw new Error("SOL balance too low or unavailable for spending");
+      if (!this.canSpend && (opens || (options.cost ?? 0)>0)) throw new Error("SOL balance too low or unavailable for spending");
       const latest = this.c.dry ? undefined : await this.rpc.getLatestBlockhashAndContext("confirmed");
       const swap=await options.prepareSwap?.();
       if (swap) { memo=swap.memo; ixs=swap.ixs; }

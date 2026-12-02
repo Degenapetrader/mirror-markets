@@ -1,4 +1,4 @@
-# Pricekeeper (working name) — build plan
+# Mirror Markets — build plan
 
 Solana "Perps and Prediction Markets" hackathon entry (submissions close Tue 8 Dec 2026, 21:00 UTC) and the PREDICT
 "Best use of the pm-AMM" bounty. Devnet only (mock USDC); Polymarket is read-only, never traded.

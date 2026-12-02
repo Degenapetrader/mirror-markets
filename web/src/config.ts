@@ -12,7 +12,7 @@
 import { PublicKey } from "@solana/web3.js";
 
 /** Working name: change it here only. */
-export const APP_NAME = "Pricekeeper";
+export const APP_NAME = "Mirror Markets";
 
 export const DEVNET_RPC = "https://api.devnet.solana.com";
 /** `getGenesisHash` on api.devnet.solana.com (checked 2 Dec 2026). */

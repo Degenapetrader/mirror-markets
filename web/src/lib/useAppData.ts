@@ -19,6 +19,9 @@ import {
   fetchWallet,
   findMirrorOnChain,
   isRateLimited,
+  liveStatus,
+  liveStatusRev,
+  scanKeeperHistory,
   type FeedEntry,
   type GroupRow,
   type MarketRow,
@@ -42,21 +45,28 @@ export interface MarketView {
   endTs: number;
   /** Pool YES price (reserves rescaled to now). */
   pool: number;
-  /** Polymarket YES midpoint, null when unavailable. */
+  /**
+   * The Polymarket price the keeper targets: the YES midpoint; for a group leg,
+   * normalized over the group (leg midpoint / sum of the legs' midpoints).
+   * Null when unavailable.
+   */
   pm: number | null;
   /** Pool minus Polymarket, in points. */
   gap: number | null;
   status: MarketStatus;
   winner: "yes" | "no" | null;
   tradable: boolean;
+  /** Polymarket's names for the YES / NO sides (e.g. "Up" / "Down"); "Yes" / "No" by default. */
+  yesName: string;
+  noName: string;
 }
 
 export interface GroupView {
   pubkey: string;
   name: string;
   legs: MarketView[];
+  /** Sum of the legs' pool prices; the keeper holds it at 100%. */
   poolSum: number;
-  pmSum: number | null;
   status: MarketStatus;
   endTs: number;
 }
@@ -65,7 +75,7 @@ export type Phase = "checking" | "blocked" | "no-keeper" | "loading" | "ready";
 
 const RANK: Record<MarketStatus, number> = { tracking: 0, aligning: 0, opening: 0, manual: 1, waiting: 2, settled: 3 };
 
-const TITLES_KEY = "pricekeeper.titles.v1";
+const TITLES_KEY = "pricekeeper.titles.v2";
 
 function loadTitles(): Map<string, PmTitle> {
   try {
@@ -81,12 +91,17 @@ function view(row: MarketRow, mids: Map<string, number>, titles: Map<string, PmT
   const st = marketState(row.account, now);
   const endTs = row.account.endTs.toNumber();
   const pm = mirror ? (mids.get(mirror.pm.token) ?? null) : null;
+  const t = mirror ? titles.get(mirror.pm.slug) : undefined;
+  const yesAt = mirror && t?.outcomes?.length === 2 ? (t.tokens?.indexOf(mirror.pm.token) ?? -1) : -1;
+  // Latest status memo from the keeper wins over the build-time registry snapshot;
+  // an on-chain resolved market is settled whatever the memos say.
+  const keeperStatus = liveStatus(row.pubkey)?.status ?? mirror?.status;
   let status: MarketStatus = "tracking";
   if (row.account.resolved) status = "settled";
-  else if (mirror?.status === "manual") status = "manual";
-  else if (now >= endTs || mirror?.status === "settled") status = "waiting";
-  else if (mirror?.status === "opening") status = "opening";
-  else if (mirror?.status === "aligning") status = "aligning";
+  else if (keeperStatus === "manual") status = "manual";
+  else if (now >= endTs || keeperStatus === "settled") status = "waiting";
+  else if (keeperStatus === "opening") status = "opening";
+  else if (keeperStatus === "aligning") status = "aligning";
   return {
     pubkey: row.pubkey,
     account: row.account,
@@ -101,6 +116,8 @@ function view(row: MarketRow, mids: Map<string, number>, titles: Map<string, PmT
     status,
     winner: st.winner,
     tradable: !row.account.resolved && now < endTs,
+    yesName: yesAt >= 0 && t?.outcomes ? t.outcomes[yesAt] : "Yes",
+    noName: yesAt >= 0 && t?.outcomes ? t.outcomes[1 - yesAt] : "No",
   };
 }
 
@@ -135,6 +152,8 @@ export function useAppData(owner: PublicKey | null) {
   const [rateLimited, setRateLimited] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mirrorTick, setMirrorTick] = useState(0);
+  const [statusRev, setStatusRev] = useState(0);
+  const historyRead = useRef(false);
   const [titles, setTitles] = useState<Map<string, PmTitle>>(loadTitles);
   const titlesRef = useRef(titles);
   titlesRef.current = titles;
@@ -175,9 +194,10 @@ export function useAppData(owner: PublicKey | null) {
         return false;
       }
       if (ok !== true) {
+        // One small call: retry at the normal pace rather than backing off before anything is shown.
         setRateLimited(limited);
         setError(lastErr);
-        return limited;
+        return false;
       }
       devnetOk.current = true;
     }
@@ -242,11 +262,16 @@ export function useAppData(owner: PublicKey | null) {
     const g = await attempt(() => fetchGroups(groupKeys));
     if (g) setGroups(g);
 
+    // Status memos older than the feed window: one history read per page load.
+    if (!historyRead.current && (await attempt(() => scanKeeperHistory(keeper))) !== undefined)
+      historyRead.current = true;
+
     const f = await attempt(() => fetchKeeperFeed(keeper));
     if (f) {
       setFeed(f);
       setFeedLoaded(true);
     }
+    setStatusRev(liveStatusRev());
 
     // Markets newer than the registry snapshot: read their mirror memo (1 per refresh).
     const unmapped = current.filter((r) => {
@@ -324,10 +349,21 @@ export function useAppData(owner: PublicKey | null) {
     }
   }, []);
 
+  /** Re-read the burner's balances now (e.g. right after it received fee SOL). */
+  const refreshWallet = useCallback(async () => {
+    const o = ownerRef.current;
+    if (!o) return;
+    try {
+      setWallet(await fetchWallet(o, rowsRef.current));
+    } catch (e) {
+      if (!isRateLimited(e)) setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
   const derived = useMemo(() => {
     void mirrorTick;
+    void statusRev;
     const markets = rows.map((r) => view(r, mids, titles, now));
-    const byKey = new Map(markets.map((m) => [m.pubkey, m]));
     const groupByKey = new Map(groups.map((g) => [g.pubkey, g]));
     const grouped = new Map<string, MarketView[]>();
     const singles: MarketView[] = [];
@@ -343,13 +379,18 @@ export function useAppData(owner: PublicKey | null) {
         const ib = order.indexOf(b.pubkey);
         return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
       });
-      const pmSum = legs.every((l) => l.pm != null) ? legs.reduce((s, l) => s + (l.pm ?? 0), 0) : null;
+      // The keeper targets normalized Polymarket prices (leg / sum of legs), so the
+      // group sums to exactly 100%; compare each leg with that, not the raw midpoint.
+      const rawSum = legs.every((l) => l.pm != null) ? legs.reduce((s, l) => s + (l.pm ?? 0), 0) : 0;
+      legs.forEach((l, i) => {
+        const pm = rawSum > 0 && l.pm != null ? l.pm / rawSum : null;
+        legs[i] = { ...l, pm, gap: l.status === "settled" ? null : gapPts(l.pool, pm) };
+      });
       return {
         pubkey: key,
         name: groupTitle(legs, titles) ?? g?.name ?? legs[0]?.name ?? "Group",
         legs,
         poolSum: legs.reduce((s, l) => s + l.pool, 0),
-        pmSum,
         status: groupStatus(legs, g),
         endTs: g ? g.account.endTs.toNumber() : Math.max(...legs.map((l) => l.endTs)),
       };
@@ -358,8 +399,9 @@ export function useAppData(owner: PublicKey | null) {
       RANK[a.status] - RANK[b.status] || a.endTs - b.endTs;
     singles.sort(byRank);
     groupViews.sort(byRank);
-    return { markets, byKey, singles, groups: groupViews };
-  }, [rows, groups, mids, titles, now, mirrorTick]);
+    const all = [...groupViews.flatMap((g) => g.legs), ...singles];
+    return { markets: all, byKey: new Map(all.map((m) => [m.pubkey, m])), singles, groups: groupViews };
+  }, [rows, groups, mids, titles, now, mirrorTick, statusRev]);
 
   return {
     phase,
@@ -375,6 +417,7 @@ export function useAppData(owner: PublicKey | null) {
     error,
     now,
     refreshAfterTrade,
+    refreshWallet,
   };
 }
 

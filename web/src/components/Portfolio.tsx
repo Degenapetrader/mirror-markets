@@ -86,7 +86,7 @@ export function Portfolio({ data, burner }: { data: AppData; burner: BurnerWalle
       <dl className="pf-figs">
         <div>
           <dt>Cash</dt>
-          <dd className="num">{usdc == null ? "–" : `${usd(usdc)} mUSDC`}</dd>
+          <dd className="num">{usdc == null ? "—" : `${usd(usdc)} mUSDC`}</dd>
         </div>
         <div>
           <dt>Positions at pool prices</dt>
@@ -94,7 +94,7 @@ export function Portfolio({ data, burner }: { data: AppData; burner: BurnerWalle
         </div>
         <div>
           <dt>Network fees balance</dt>
-          <dd className="num">{sol == null ? "–" : `${sol.toFixed(4)} SOL`}</dd>
+          <dd className="num">{sol == null ? "—" : `${sol.toFixed(4)} SOL`}</dd>
         </div>
       </dl>
       {positions.length === 0 ? (
@@ -134,7 +134,7 @@ export function Portfolio({ data, burner }: { data: AppData; burner: BurnerWalle
                       <a href={`#/m/${p.m.pubkey}`}>{p.m.group && p.m.label ? `${p.m.label}: ${p.m.name}` : p.m.name}</a>
                     </th>
                     <td>
-                      <span className={`side-tag side-${p.side}`}>{p.side === "yes" ? "Yes" : "No"}</span>
+                      <span className={`side-tag side-${p.side}`}>{p.side === "yes" ? p.m.yesName : p.m.noName}</span>
                     </td>
                     <td className="num-cell num">{raw6(p.raw)}</td>
                     <td className="num-cell num">{pct(price)}</td>

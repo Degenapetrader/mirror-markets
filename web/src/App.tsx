@@ -41,6 +41,12 @@ function App() {
   const devnetOk = !CONFIG.errors.length && data.phase !== "checking" && data.phase !== "blocked";
   const burner = useBurnerWallet({ storageKey: "pricekeeper-burner", enabled: devnetOk });
   useEffect(() => setOwner(burner.publicKey), [burner.publicKey]);
+  // Fee SOL just arrived: re-read balances now so trading unlocks without waiting for the next refresh.
+  const sponsorSig = burner.sponsor.phase === "sent" ? burner.sponsor.signature : null;
+  const { refreshWallet } = data;
+  useEffect(() => {
+    if (sponsorSig) void refreshWallet();
+  }, [sponsorSig, refreshWallet]);
   const marketKey = hash.startsWith("#/m/") ? decodeURIComponent(hash.slice(4)) : null;
 
   // Section anchors (#markets, #portfolio…) after coming back from a market page.

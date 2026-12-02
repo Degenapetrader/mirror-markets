@@ -1,7 +1,7 @@
 import { CONFIG, POLL_MS, explorer } from "../config";
 import type { FeedEntry } from "../lib/chain";
 import { ago, fullTime, pct } from "../lib/format";
-import type { ActionKind } from "../lib/memo";
+import type { ActionKind, RegistryStatus } from "../lib/memo";
 import type { AppData, MarketView } from "../lib/useAppData";
 import { ExtLink } from "./ui";
 
@@ -15,23 +15,69 @@ const ACTION_TEXT: Record<ActionKind | "mirror", string> = {
   mirror: "Linked to Polymarket",
 };
 
+const STATUS_WORD: Record<RegistryStatus, string> = {
+  opening: "opening",
+  aligning: "aligning to Polymarket",
+  tracking: "tracking Polymarket",
+  settled: "settled",
+  manual: "needs a manual result",
+};
+
+const short = (k: string) => `Market ${k.slice(0, 4)}…${k.slice(-4)}`;
+
 function marketTitle(m: MarketView | undefined, fallback: string): string {
   if (!m) return fallback;
   return m.group && m.label ? `${m.label}: ${m.name}` : m.name;
 }
 
+/** On a market's own page (`only`), market names are left out and only its status lines shown. */
 export function FeedItem({
   e,
   byKey,
   now,
-  showMarket = true,
+  only,
 }: {
   e: FeedEntry;
   byKey: Map<string, MarketView>;
   now: number;
-  showMarket?: boolean;
+  only?: string;
 }) {
   const a = e.action;
+  const statuses = only ? e.statuses.filter((st) => st.m === only) : e.statuses;
+  const statusLines = statuses.map((st) => {
+    const m = byKey.get(st.m);
+    const name = m ? (m.group && m.label ? m.label : m.name) : short(st.m);
+    return (
+      <p className="feed-status-line" key={st.m}>
+        {!only && (
+          <>
+            <a href={`#/m/${st.m}`}>{name}</a>:{" "}
+          </>
+        )}
+        now {STATUS_WORD[st.status]}
+        {st.why ? <span className="muted"> ({st.why})</span> : null}
+      </p>
+    );
+  });
+  // A status-only transaction: a small neutral entry.
+  if (!a && !e.mirror) {
+    return (
+      <li className="feed-item feed-status">
+        <div className="feed-top">
+          <span className="act">Status</span>
+          {e.failed && <span className="act-failed">Failed</span>}
+          <time dateTime={e.time ? new Date(e.time * 1000).toISOString() : undefined} title={fullTime(e.time)}>
+            {ago(e.time, now)}
+          </time>
+        </div>
+        {statusLines}
+        <ExtLink className="feed-tx" href={explorer.tx(e.sig)}>
+          Transaction
+        </ExtLink>
+      </li>
+    );
+  }
+  const showMarket = !only;
   const kind = a ? a.k : "mirror";
   const marketKey = a?.m ?? e.mirror?.m ?? "";
   const m = byKey.get(marketKey);
@@ -46,7 +92,7 @@ export function FeedItem({
       </div>
       {showMarket && marketKey && (
         <a className="feed-market" href={`#/m/${marketKey}`}>
-          {marketTitle(m, e.mirror?.label || `Market ${marketKey.slice(0, 4)}…${marketKey.slice(-4)}`)}
+          {marketTitle(m, e.mirror?.label || short(marketKey))}
         </a>
       )}
       {a?.why && <p className="feed-why">{a.why}</p>}
@@ -73,6 +119,7 @@ export function FeedItem({
           </div>
         </dl>
       )}
+      {statusLines}
       <ExtLink className="feed-tx" href={explorer.tx(e.sig)}>
         Transaction
       </ExtLink>

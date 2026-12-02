@@ -92,7 +92,7 @@ export function GapValue({ gap, status }: { gap: number | null; status: MarketSt
     status === "aligning" ? "Aligning" : status === "opening" ? "Opening" : tone === "settled" ? "" : GAP_WORD[gapClass(gap)];
   return (
     <span className={`gap gap-${tone}`}>
-      <span className="num">{status === "settled" ? "–" : pts(gap)}</span>
+      <span className="num">{status === "settled" ? "—" : pts(gap)}</span>
       {word && <span className="gap-word">{word}</span>}
     </span>
   );
@@ -131,6 +131,12 @@ export function statusHint(status: MarketStatus): string {
   return STATUS_HINT[status];
 }
 
-export function settledText(winner: "yes" | "no" | null): string | undefined {
-  return winner ? `Settled: ${winner === "yes" ? "Yes" : "No"}` : undefined;
+export function settledText(m: { winner: "yes" | "no" | null; yesName: string; noName: string }): string | undefined {
+  return m.winner ? `Settled: ${m.winner === "yes" ? m.yesName : m.noName}` : undefined;
+}
+
+/** The outcome chip next to a title: the label unless the title already says it, else a named YES side (Up). */
+export function outcomeChip(m: { name: string; label: string; yesName: string }): string | null {
+  if (m.label && !m.name.toLowerCase().includes(m.label.toLowerCase())) return m.label;
+  return m.yesName !== "Yes" ? m.yesName : null;
 }

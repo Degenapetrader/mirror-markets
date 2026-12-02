@@ -3,9 +3,10 @@
  *
  * Copied from sparkfun-labs/pm-amm, examples/burner-wallet/useBurnerWallet.ts
  * (branch pr-6), MIT License, Copyright (c) sparkfun-labs/pm-amm contributors.
- * Changes: `enabled` flag (wait for the devnet check), a `fund()` retry and
- * `setBalances` so the app's own poll can update balances; "use client" and
- * the import/export helpers dropped (unused here).
+ * Changes: `enabled` flag (wait for the devnet check), a `fund()` retry,
+ * `setBalances` so the app's own poll can update balances, and fee SOL from
+ * /api/sponsor right after the faucet funds the wallet (or on retry) while it
+ * holds < LOW.sol; "use client" and the import/export helpers dropped.
  *
  * See burner.ts for the DEVNET-ONLY caveat.
  */
@@ -16,13 +17,17 @@ import {
   DEVNET,
   type Balances,
   type FundResult,
+  type SponsorResult,
+  LOW,
   createBurnerClient,
   ensureFunded,
   getBalances,
   loadOrCreateBurner,
+  sponsorBurner,
 } from "./burner";
 
 export type BurnerStatus = "loading" | "funding" | "ready" | "error";
+export type SponsorState = SponsorResult | { phase: "idle" } | { phase: "requesting" };
 
 export function useBurnerWallet(
   opts: { storageKey?: string; rpc?: string; enabled?: boolean } = {},
@@ -35,6 +40,7 @@ export function useBurnerWallet(
   const [error, setError] = useState<string | null>(null);
   const [lastFund, setLastFund] = useState<FundResult | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [sponsor, setSponsor] = useState<SponsorState>({ phase: "idle" });
 
   // localStorage only exists in the browser: create/load after mount.
   useEffect(() => {
@@ -51,11 +57,35 @@ export function useBurnerWallet(
     if (!keypair) return;
     let cancelled = false;
     setStatus("funding");
-    ensureFunded(connection, keypair.publicKey)
-      .then(({ balances, fund }) => {
+    const owner = keypair.publicKey;
+    (async () => {
+      const { balances: before, fund } = await ensureFunded(connection, owner);
+      if (cancelled) return;
+      let balances = before;
+      setBalances(balances);
+      setLastFund(fund);
+      // Fee SOL: right after the faucet funded this wallet, or when the user retries.
+      if (balances.sol < LOW.sol && (fund?.funded || attempt > 0)) {
+        setSponsor({ phase: "requesting" });
+        const result = await sponsorBurner(owner);
         if (cancelled) return;
-        setBalances(balances);
-        setLastFund(fund);
+        setSponsor(result);
+        if (result.phase === "sent") {
+          // Confirmed by the endpoint; one short re-read in case this RPC node lags behind.
+          balances = await getBalances(connection, owner);
+          if (balances.sol === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            balances = await getBalances(connection, owner);
+          }
+          if (cancelled) return;
+          setBalances(balances);
+        }
+      }
+      return { balances, fund };
+    })()
+      .then((r) => {
+        if (cancelled || !r) return;
+        const { balances, fund } = r;
         const empty = balances.sol === 0 || balances.usdc === 0;
         if (fund && !fund.funded && empty) {
           setError(fund.reason);
@@ -75,12 +105,15 @@ export function useBurnerWallet(
     };
   }, [connection, keypair, attempt]);
 
+  // A new wallet starts with no sponsor history.
+  useEffect(() => setSponsor({ phase: "idle" }), [keypair]);
+
   /** Re-read balances (call after a trade). */
   const refresh = useCallback(async () => {
     if (keypair) setBalances(await getBalances(connection, keypair.publicKey));
   }, [connection, keypair]);
 
-  /** Ask the faucet again (it tops up when the wallet is low; 1 claim per hour). */
+  /** Top up again: the faucet when low (1 claim per hour), then fee SOL if still below LOW.sol. */
   const fund = useCallback(() => setAttempt((n) => n + 1), []);
 
   // Keypair.publicKey returns a NEW PublicKey on every access: memoize it.
@@ -95,6 +128,7 @@ export function useBurnerWallet(
     status,
     error,
     lastFund,
+    sponsor,
     refresh,
     fund,
   };

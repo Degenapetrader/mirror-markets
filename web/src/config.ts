@@ -21,6 +21,8 @@ export const PROGRAM_ID = new PublicKey("GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3T
 /** mUSDC, 6 decimals (devnet mock USDC). */
 export const USDC_MINT = new PublicKey("3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ");
 export const FAUCET_URL = "https://pm-amm-devnet.vercel.app/api/faucet";
+/** Same-origin Vercel function (web/api/sponsor.ts): 0.01 devnet SOL for a burner's fees. Absent in vite dev. */
+export const SPONSOR_URL = "/api/sponsor";
 /** Current `Market` account size; older layouts are skipped. */
 export const MARKET_ACCOUNT_SIZE = 443;
 

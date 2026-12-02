@@ -1,7 +1,7 @@
 import { explorer, polymarketUrl } from "../config";
 import { pct, timeLeft } from "../lib/format";
 import type { AppData, GroupView, MarketView } from "../lib/useAppData";
-import { ExtLink, GapValue, PriceRail, RailLegend, StatusBadge, railTone, settledText } from "./ui";
+import { ExtLink, GapValue, PriceRail, RailLegend, StatusBadge, outcomeChip, railTone, settledText } from "./ui";
 
 function Cells({ m, now }: { m: MarketView; now: number }) {
   return (
@@ -46,8 +46,8 @@ function MarketRow({ m, now }: { m: MarketView; now: number }) {
           {m.name}
         </a>
         <div className="mrow-meta">
-          {m.label && <span className="outcome">{m.label}</span>}
-          <StatusBadge status={m.status} settledText={settledText(m.winner)} />
+          {outcomeChip(m) && <span className="outcome">{outcomeChip(m)}</span>}
+          <StatusBadge status={m.status} settledText={settledText(m)} />
           <Links m={m} />
         </div>
       </div>
@@ -73,15 +73,16 @@ function GroupBlock({ g, now }: { g: GroupView; now: number }) {
             <StatusBadge status={g.status} settledText={winner ? `Settled: ${winner.label || winner.name}` : undefined} />
             <ExtLink href={explorer.account(g.pubkey)}>Explorer</ExtLink>
           </div>
+          <p className="gnote">Polymarket prices are scaled so the outcomes add up to 100%.</p>
         </div>
         <dl className="gsum">
           <div>
-            <dt>Polymarket sum</dt>
-            <dd className="num">{pct(g.pmSum)}</dd>
-          </div>
-          <div>
             <dt>Pool sum</dt>
             <dd className="num strong">{pct(g.poolSum)}</dd>
+          </div>
+          <div>
+            <dt>Target</dt>
+            <dd className="num">100.0%</dd>
           </div>
         </dl>
       </div>
@@ -93,7 +94,7 @@ function GroupBlock({ g, now }: { g: GroupView; now: number }) {
                 {l.label || l.name}
               </a>
               <div className="mrow-meta">
-                {l.status !== g.status && <StatusBadge status={l.status} settledText={settledText(l.winner)} />}
+                {l.status !== g.status && <StatusBadge status={l.status} settledText={settledText(l)} />}
                 {l.mirror && <ExtLink href={polymarketUrl(l.mirror.pm.slug)}>Polymarket</ExtLink>}
               </div>
             </div>

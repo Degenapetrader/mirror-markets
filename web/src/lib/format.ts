@@ -2,7 +2,7 @@ import { GAP_OK_PTS, GAP_WIDE_PTS } from "../config";
 
 /** 0.6213 -> "62.1%" */
 export function pct(p: number | null | undefined, digits = 1): string {
-  return p == null || !Number.isFinite(p) ? "–" : `${(p * 100).toFixed(digits)}%`;
+  return p == null || !Number.isFinite(p) ? "—" : `${(p * 100).toFixed(digits)}%`;
 }
 
 /** Pool minus Polymarket, in probability points. */
@@ -12,7 +12,7 @@ export function gapPts(pool: number | null, ref: number | null): number | null {
 
 /** -3.94 -> "−3.9 pts" (true minus sign) */
 export function pts(g: number | null): string {
-  if (g == null || !Number.isFinite(g)) return "–";
+  if (g == null || !Number.isFinite(g)) return "—";
   const v = Math.abs(g) < 0.05 ? 0 : g;
   const sign = v > 0 ? "+" : v < 0 ? "−" : "";
   return `${sign}${Math.abs(v).toFixed(1)} pts`;
@@ -35,7 +35,7 @@ export const GAP_WORD: Record<GapClass, string> = {
 
 /** 1234.5 -> "1,234.50" */
 export function usd(n: number | null | undefined, digits = 2): string {
-  if (n == null || !Number.isFinite(n)) return "–";
+  if (n == null || !Number.isFinite(n)) return "—";
   return n.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 

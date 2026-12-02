@@ -12,6 +12,7 @@ import {
   RailLegend,
   StatusBadge,
   railTone,
+  outcomeChip,
   settledText,
   statusHint,
 } from "./ui";
@@ -64,12 +65,16 @@ function GroupContext({ m, data }: { m: MarketView; data: AppData }) {
       <div className="panel-head">
         <h2 id="group-h">All outcomes in “{g.name}”</h2>
       </div>
+      <p className="gnote">
+        The keeper scales Polymarket's prices so the outcomes add up to exactly 100%, then holds each pool at its
+        scaled price.
+      </p>
       <table className="legs-table">
         <thead>
           <tr>
             <th scope="col">Outcome</th>
             <th scope="col" className="num-cell">
-              Polymarket
+              Polymarket (scaled)
             </th>
             <th scope="col" className="num-cell">
               Pool
@@ -95,8 +100,8 @@ function GroupContext({ m, data }: { m: MarketView; data: AppData }) {
         </tbody>
         <tfoot>
           <tr>
-            <th scope="row">Sum (should be 100%)</th>
-            <td className="num-cell num">{pct(g.pmSum)}</td>
+            <th scope="row">Sum (target 100%)</th>
+            <td className="num-cell num">{g.legs.every((l) => l.pm != null) ? "100.0%" : pct(null)}</td>
             <td className="num-cell num">{pct(g.poolSum)}</td>
             <td />
           </tr>
@@ -126,7 +131,9 @@ export function MarketPage({ pubkey, data, burner }: { pubkey: string; data: App
     );
   }
 
-  const actions = data.feed.filter((e) => e.action?.m === m.pubkey || e.mirror?.m === m.pubkey);
+  const actions = data.feed.filter(
+    (e) => e.action?.m === m.pubkey || e.mirror?.m === m.pubkey || e.statuses.some((st) => st.m === m.pubkey),
+  );
   const title = m.group && m.label ? m.label : m.name;
   const group = m.group ? data.groups.find((g) => g.pubkey === m.group) : undefined;
 
@@ -141,8 +148,8 @@ export function MarketPage({ pubkey, data, burner }: { pubkey: string; data: App
             {group && <p className="detail-group">{group.name}</p>}
             <h1>{title}</h1>
             <div className="mrow-meta">
-              {m.label && !m.group && <span className="outcome">Outcome: {m.label}</span>}
-              <StatusBadge status={m.status} settledText={settledText(m.winner)} />
+              {!m.group && outcomeChip(m) && <span className="outcome">Prices for: {outcomeChip(m)}</span>}
+              <StatusBadge status={m.status} settledText={settledText(m)} />
               <span className="muted num">
                 {m.status === "settled" || m.endTs * 1000 < Date.now() ? "Ended" : `Ends in ${timeLeft(m.endTs, data.now)}`}
               </span>
@@ -194,7 +201,7 @@ export function MarketPage({ pubkey, data, burner }: { pubkey: string; data: App
             {actions.length ? (
               <ol className="feed-list">
                 {actions.map((e) => (
-                  <FeedItem key={e.sig} e={e} byKey={data.byKey} now={data.now} showMarket={false} />
+                  <FeedItem key={e.sig} e={e} byKey={data.byKey} now={data.now} only={m.pubkey} />
                 ))}
               </ol>
             ) : (

@@ -17,7 +17,16 @@ import {
   PROGRAM_ID,
   USDC_MINT,
 } from "../config";
-import { memoJson, memoStrings, parseAction, parseMirror, type ActionMemo, type Mirror } from "./memo";
+import {
+  memoJson,
+  memoStrings,
+  parseAction,
+  parseMirror,
+  parseStatus,
+  type ActionMemo,
+  type Mirror,
+  type StatusMemo,
+} from "./memo";
 import { rememberMirror } from "./registry";
 
 export const readConnection = new Connection(CONFIG.rpc, {
@@ -119,6 +128,18 @@ export async function fetchMidpoints(tokens: string[]): Promise<Map<string, numb
 export interface PmTitle {
   question: string;
   event: string | null;
+  /** Outcome names and their CLOB token ids, in Polymarket's order (e.g. Up/Down). */
+  outcomes?: string[];
+  tokens?: string[];
+}
+
+function jsonList(v: unknown): string[] | undefined {
+  try {
+    const list: unknown = typeof v === "string" ? JSON.parse(v) : v;
+    return Array.isArray(list) && list.every((x) => typeof x === "string") ? (list as string[]) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Questions (and event titles) by market slug, from Polymarket's public Gamma API. */
@@ -137,6 +158,8 @@ export async function fetchPolymarketTitles(slugs: string[]): Promise<Map<string
         out.set(m.slug, {
           question: m.question,
           event: typeof events[0]?.title === "string" ? (events[0].title as string) : null,
+          outcomes: jsonList(m.outcomes),
+          tokens: jsonList(m.clobTokenIds),
         });
     }
   };
@@ -158,9 +181,10 @@ export interface FeedEntry {
   failed: boolean;
   action: ActionMemo | null;
   mirror: Mirror | null;
+  statuses: StatusMemo[];
 }
 
-const FEED_KEY = "pricekeeper.feed.v1";
+const FEED_KEY = "pricekeeper.feed.v2";
 const FEED_LIMIT = 25;
 /**
  * The public devnet RPC allows ~10 getTransaction / getSignaturesForAddress /
@@ -174,7 +198,10 @@ type Cached = Omit<FeedEntry, "sig"> & { sig: string };
 const feedCache = new Map<string, Cached>();
 try {
   const raw: unknown = JSON.parse(localStorage.getItem(FEED_KEY) ?? "[]");
-  if (Array.isArray(raw)) for (const e of raw as Cached[]) if (e && typeof e.sig === "string") feedCache.set(e.sig, e);
+  if (Array.isArray(raw))
+    for (const e of raw as Cached[])
+      if (e && typeof e.sig === "string")
+        feedCache.set(e.sig, { ...e, statuses: Array.isArray(e.statuses) ? e.statuses : [] });
 } catch {
   // ignore a corrupt cache
 }
@@ -191,13 +218,104 @@ function saveFeedCache() {
 function entryFromMemos(sig: string, time: number | null, failed: boolean, memos: string[]): Cached {
   let action: ActionMemo | null = null;
   let mirror: Mirror | null = null;
+  const statuses: StatusMemo[] = [];
   for (const s of memos) {
     const json = memoJson(s);
     mirror = mirror ?? parseMirror(json);
     action = action ?? parseAction(json);
+    const st = parseStatus(json);
+    if (st) statuses.push(st);
   }
-  if (mirror) rememberMirror(mirror);
-  return { sig, time, failed, action, mirror };
+  if (mirror && !failed) rememberMirror(mirror);
+  return { sig, time, failed, action, mirror, statuses };
+}
+
+// ---- live status (status memos over the build-time registry) -------------------
+
+export interface StatusSeen extends StatusMemo {
+  time: number;
+  sig: string;
+}
+
+const statusMap = new Map<string, StatusSeen>();
+let statusKeeper: string | null = null;
+/** Newest keeper signature already scanned for status memos (stored per keeper). */
+let historyUntil: string | null = null;
+let statusRev = 0;
+const statusKey = (keeper: string) => `pricekeeper.status.v1.${keeper}`;
+
+function loadStatuses(keeper: string) {
+  if (statusKeeper === keeper) return;
+  statusKeeper = keeper;
+  statusMap.clear();
+  historyUntil = null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(statusKey(keeper)) ?? "null") as {
+      map?: [string, StatusSeen][];
+      until?: unknown;
+    } | null;
+    for (const [m, v] of raw?.map ?? []) if (v && typeof v.status === "string") statusMap.set(m, v);
+    historyUntil = typeof raw?.until === "string" ? raw.until : null;
+  } catch {
+    // corrupt: rescan
+  }
+}
+
+function saveStatuses() {
+  if (!statusKeeper) return;
+  try {
+    localStorage.setItem(statusKey(statusKeeper), JSON.stringify({ map: [...statusMap], until: historyUntil }));
+  } catch {
+    // storage blocked: memory only
+  }
+}
+
+/** Apply status memos oldest first, so the newest one per market wins. */
+function noteStatuses(entries: Cached[]): boolean {
+  let changed = false;
+  const now = Date.now() / 1000;
+  const ordered = [...entries].reverse().sort((a, b) => (a.time ?? now) - (b.time ?? now));
+  for (const e of ordered) {
+    if (e.failed) continue;
+    for (const st of e.statuses) {
+      const time = e.time ?? now;
+      const cur = statusMap.get(st.m);
+      if (cur && time < cur.time) continue;
+      if (!cur || cur.status !== st.status || cur.sig !== e.sig) changed = true;
+      statusMap.set(st.m, { ...st, time, sig: e.sig });
+    }
+  }
+  if (changed) statusRev++;
+  return changed;
+}
+
+/** Latest status memo seen for a market, if any. */
+export function liveStatus(market: string): StatusSeen | undefined {
+  return statusMap.get(market);
+}
+
+/** Bumps whenever a status memo changes the live status of a market. */
+export function liveStatusRev(): number {
+  return statusRev;
+}
+
+/**
+ * Once per page load: status (and mirror) memos from the keeper's history,
+ * up to 1,000 transactions newer than the last scan, in one call. Memo text
+ * comes with the signatures, so no transaction is fetched.
+ */
+export async function scanKeeperHistory(keeper: PublicKey): Promise<void> {
+  loadStatuses(keeper.toBase58());
+  const sigs = await readConnection.getSignaturesForAddress(keeper, {
+    limit: 1000,
+    ...(historyUntil ? { until: historyUntil } : {}),
+  });
+  const entries = sigs.map((s) =>
+    entryFromMemos(s.signature, s.blockTime ?? null, s.err !== null, s.memo ? (splitSignatureMemo(s.memo) ?? []) : []),
+  );
+  noteStatuses(entries);
+  if (sigs.length) historyUntil = sigs[0].signature;
+  saveStatuses();
 }
 
 /**
@@ -234,16 +352,15 @@ export function splitSignatureMemo(memo: string): string[] | null {
  * can't be split are read from the transaction's Memo logs, a few per refresh.
  */
 export async function fetchKeeperFeed(keeper: PublicKey): Promise<FeedEntry[]> {
+  loadStatuses(keeper.toBase58());
   const sigs = await readConnection.getSignaturesForAddress(keeper, { limit: FEED_LIMIT });
   const needTx: typeof sigs = [];
-  let changed = false;
+  const fresh: Cached[] = [];
   for (const s of sigs) {
     if (feedCache.has(s.signature)) continue;
     const parts = s.memo ? splitSignatureMemo(s.memo) : [];
-    if (parts) {
-      feedCache.set(s.signature, entryFromMemos(s.signature, s.blockTime ?? null, s.err !== null, parts));
-      changed = true;
-    } else needTx.push(s);
+    if (parts) fresh.push(entryFromMemos(s.signature, s.blockTime ?? null, s.err !== null, parts));
+    else needTx.push(s);
   }
   const batch = needTx.slice(0, FEED_TX_PER_REFRESH);
   if (batch.length) {
@@ -253,17 +370,17 @@ export async function fetchKeeperFeed(keeper: PublicKey): Promise<FeedEntry[]> {
     );
     batch.forEach((s, i) => {
       const tx = txs[i];
-      feedCache.set(
-        s.signature,
-        entryFromMemos(s.signature, s.blockTime ?? null, s.err !== null, tx ? memoStrings(tx) : []),
-      );
+      fresh.push(entryFromMemos(s.signature, s.blockTime ?? null, s.err !== null, tx ? memoStrings(tx) : []));
     });
-    changed = true;
   }
-  if (changed) saveFeedCache();
+  if (fresh.length) {
+    for (const e of fresh) feedCache.set(e.sig, e);
+    saveFeedCache();
+    if (noteStatuses(fresh)) saveStatuses();
+  }
   return sigs
     .map((s) => feedCache.get(s.signature))
-    .filter((e): e is Cached => !!e && (!!e.action || !!e.mirror));
+    .filter((e): e is Cached => !!e && (!!e.action || !!e.mirror || e.statuses.length > 0));
 }
 
 /** A market's mirror memo, from its creation (= oldest) transactions. */

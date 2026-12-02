@@ -5,8 +5,8 @@
  * Copied from sparkfun-labs/pm-amm, examples/burner-wallet/burner.ts (branch
  * pr-6, the fixed version), MIT License, Copyright (c) sparkfun-labs/pm-amm
  * contributors. Changes: the devnet constants come from ../config (one config
- * module), and concurrent `ensureFunded` calls for the same wallet share one
- * faucet request.
+ * module), concurrent `ensureFunded` calls for the same wallet share one
+ * faucet request, and `sponsorBurner` (fee SOL from this app's /api/sponsor).
  *
  * On first load, a keypair is created in the browser (localStorage) and funded
  * by the pm-AMM faucet (mUSDC + a little devnet SOL for fees). The returned
@@ -27,7 +27,7 @@ import { AnchorProvider } from "@anchor-lang/core";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { PmAmmClient } from "@pm-amm/sdk";
 import bs58 from "bs58";
-import { CONFIG, FAUCET_URL, PROGRAM_ID, USDC_MINT } from "../config";
+import { CONFIG, FAUCET_URL, PROGRAM_ID, SPONSOR_URL, USDC_MINT } from "../config";
 
 export const DEVNET = {
   rpc: CONFIG.rpc,
@@ -141,6 +141,48 @@ export function ensureFunded(connection: Connection, owner: PublicKey): Promise<
   })().finally(() => inflight.delete(key));
   inflight.set(key, p);
   return p;
+}
+
+export type SponsorResult =
+  | { phase: "sent"; sol: number; signature: string }
+  | { phase: "skipped"; reason: string }
+  | { phase: "rate-limited"; retryAfterSecs?: number }
+  | { phase: "unavailable" }
+  | { phase: "error"; reason: string };
+
+/**
+ * Ask this app's /api/sponsor for a little devnet SOL for network fees (the
+ * faucet sends mUSDC only). Never throws. "unavailable" = no endpoint here
+ * (404/405, e.g. vite dev): the UI keeps its no-SOL message.
+ */
+export async function sponsorBurner(owner: PublicKey): Promise<SponsorResult> {
+  let res: Response;
+  try {
+    res = await fetch(SPONSOR_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ wallet: owner.toBase58() }),
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { phase: "error", reason: `fee top-up unreachable (${msg})` };
+  }
+  if (res.status === 404 || res.status === 405) return { phase: "unavailable" };
+  if (res.status === 429)
+    return { phase: "rate-limited", retryAfterSecs: Number(res.headers.get("Retry-After")) || undefined };
+  let body: { ok?: unknown; sent?: unknown; signature?: unknown; reason?: unknown; error?: unknown } = {};
+  try {
+    body = await res.json();
+  } catch {
+    // not JSON (e.g. an HTML 404 page from a static host)
+    if (res.ok) return { phase: "unavailable" };
+  }
+  if (!res.ok) return { phase: "error", reason: typeof body.error === "string" ? body.error : `fee top-up ${res.status}` };
+  if (body.ok === true && typeof body.sent === "number" && body.sent > 0 && typeof body.signature === "string") {
+    // The endpoint confirms the transfer before it answers: no client-side confirm wait.
+    return { phase: "sent", sol: body.sent, signature: body.signature };
+  }
+  return { phase: "skipped", reason: typeof body.reason === "string" ? body.reason : "nothing sent" };
 }
 
 // ---- signing client -------------------------------------------------------

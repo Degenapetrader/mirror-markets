@@ -903,6 +903,7 @@ main {
   flex-direction: row;
   gap: 6px;
   align-items: baseline;
+  white-space: nowrap;
 }
 .mrow-head {
   display: none;
@@ -911,7 +912,7 @@ main {
 @media (min-width: 760px) {
   /* Two lines: the title on top, then a wide rail and the number columns. */
   .mrow {
-    grid-template-columns: minmax(0, 1fr) 84px 70px 92px 70px 72px;
+    grid-template-columns: minmax(0, 1fr) 84px 70px 92px 80px 72px;
     grid-template-areas:
       "main main main main main main"
       "rail pm pool gap ends cta";
@@ -992,6 +993,14 @@ main {
 .gsum dd {
   margin: 0;
   text-align: right;
+}
+.gnote {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-top: 6px;
+}
+.group-ctx .gnote {
+  margin: -6px 0 12px;
 }
 .glegs {
   margin-top: 8px;
@@ -1081,6 +1090,20 @@ main {
 .act-mirror .act::before,
 .act-deposit .act::before {
   background: var(--ok);
+}
+.feed-status .act {
+  font-weight: 600;
+  color: var(--muted);
+}
+.feed-status-line {
+  font-size: 0.82rem;
+  color: var(--ink-2);
+}
+.feed-status-line a {
+  text-decoration: none;
+}
+.feed-status-line a:hover {
+  text-decoration: underline;
 }
 .act-failed {
   font-size: 0.75rem;

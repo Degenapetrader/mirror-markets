@@ -88,19 +88,28 @@ export function TradePanel({
   let problem: string | null = null;
   if (!market.tradable) problem = "Trading is closed on this market.";
   else if (!burner.client || burner.status === "loading" || burner.status === "funding")
-    problem = "Your test wallet is still being set up.";
+    problem =
+      burner.sponsor.phase === "requesting"
+        ? "Getting a little devnet SOL for network fees…"
+        : "Your test wallet is still being set up.";
   else if (usdcBal === 0 && solBal === 0)
     problem = "Your test wallet isn't funded yet. Open the wallet menu (top right) to ask the faucet again.";
   else if (!rawIn) problem = mode === "buy" ? "Enter an amount of mUSDC." : "Enter a number of shares.";
   else if (mode === "buy" && amt > usdcBal) problem = `You have ${usd(usdcBal)} mUSDC.`;
-  else if (mode === "sell" && rawIn > heldRaw) problem = `You hold ${raw6(heldRaw)} ${side === "yes" ? "Yes" : "No"} shares.`;
-  else if (solBal < 0.003) problem = "Your test wallet has no devnet SOL for network fees yet. Open the wallet menu (top right) to top it up.";
+  else if (mode === "sell" && rawIn > heldRaw) problem = `You hold ${raw6(heldRaw)} ${side === "yes" ? market.yesName : market.noName} shares.`;
+  else if (solBal <= 0)
+    problem = "Your test wallet has no devnet SOL for network fees yet. Open the wallet menu (top right) to top it up.";
   else if (!quote) problem = "No quote for this amount.";
 
-  const sideWord = side === "yes" ? "Yes" : "No";
+  const sideWord = side === "yes" ? market.yesName : market.noName;
   const sidePrice = side === "yes" ? market.pool : 1 - market.pool;
   const gapAfter = quote ? gapPts(quote.priceAfter, market.pm) : null;
-  const outcomeHint = market.label && market.label.toLowerCase() !== "yes" ? market.label : null;
+  const outcomeHint =
+    market.yesName !== "Yes"
+      ? `${market.yesName} shares pay 1 mUSDC each if the result is ${market.yesName}; ${market.noName} shares pay if it is ${market.noName}.`
+      : market.label && market.label.toLowerCase() !== "yes" && market.label !== market.name
+        ? `Yes pays 1 mUSDC per share if “${market.label}” happens; No pays if it doesn't.`
+        : null;
 
   async function send() {
     if (!quote || !burner.client || problem) return;
@@ -167,15 +176,14 @@ export function TradePanel({
               }
             }}
           >
-            <span className="side-name">{s === "yes" ? "Yes" : "No"}</span>
+            <span className="side-name">{s === "yes" ? market.yesName : market.noName}</span>
             <span className="num">{pct(s === "yes" ? market.pool : 1 - market.pool)}</span>
           </button>
         ))}
       </div>
-      {outcomeHint && (
-        <p className="hint">
-          Yes pays 1 mUSDC per share if “{outcomeHint}” happens; No pays if it doesn't.
-        </p>
+      {outcomeHint && <p className="hint">{outcomeHint}</p>}
+      {(market.status === "opening" || market.status === "aligning") && (
+        <p className="hint">This market is still opening with little liquidity, so small trades move its price a lot.</p>
       )}
 
       <label className="amount">
@@ -208,26 +216,26 @@ export function TradePanel({
         {mode === "buy" ? (
           <>
             <QRow k="You pay" v={`${usd(rawIn / 1e6)} mUSDC`} />
-            <QRow k={`Fee (${SWAP_FEE_BPS / 100}%)`} v={quote ? `${raw6(fee)} mUSDC` : "–"} />
-            <QRow k="You get" v={quote ? `${raw6(quote.out)} ${sideWord} shares` : "–"} strong />
-            <QRow k="Average price" v={quote ? `${usd(rawIn / quote.out, 3)} mUSDC per share` : "–"} />
-            <QRow k={`Pays if ${sideWord} wins`} v={quote ? `${raw6(quote.out)} mUSDC` : "–"} />
-            <QRow k="Minimum accepted (1% slippage)" v={quote ? `${raw6(minOut)} shares` : "–"} />
+            <QRow k={`Fee (${SWAP_FEE_BPS / 100}%)`} v={quote ? `${raw6(fee)} mUSDC` : "—"} />
+            <QRow k="You get" v={quote ? `${raw6(quote.out)} ${sideWord} shares` : "—"} strong />
+            <QRow k="Average price" v={quote ? `${usd(rawIn / quote.out, 3)} mUSDC per share` : "—"} />
+            <QRow k={`Pays if ${sideWord} wins`} v={quote ? `${raw6(quote.out)} mUSDC` : "—"} />
+            <QRow k="Minimum accepted (1% slippage)" v={quote ? `${raw6(minOut)} shares` : "—"} />
           </>
         ) : (
           <>
             <QRow k="You sell" v={`${raw6(rawIn)} ${sideWord} shares`} />
-            <QRow k={`Fee (${SWAP_FEE_BPS / 100}%)`} v={quote ? `${raw6(fee)} mUSDC` : "–"} />
-            <QRow k="You get" v={quote ? `${raw6(quote.out)} mUSDC` : "–"} strong />
-            <QRow k="Average price" v={quote ? `${usd(quote.out / rawIn, 3)} mUSDC per share` : "–"} />
-            <QRow k="Minimum accepted (1% slippage)" v={quote ? `${raw6(minOut)} mUSDC` : "–"} />
+            <QRow k={`Fee (${SWAP_FEE_BPS / 100}%)`} v={quote ? `${raw6(fee)} mUSDC` : "—"} />
+            <QRow k="You get" v={quote ? `${raw6(quote.out)} mUSDC` : "—"} strong />
+            <QRow k="Average price" v={quote ? `${usd(quote.out / rawIn, 3)} mUSDC per share` : "—"} />
+            <QRow k="Minimum accepted (1% slippage)" v={quote ? `${raw6(minOut)} mUSDC` : "—"} />
           </>
         )}
         <QRow
           k="Pool price after"
-          v={quote ? `${pct(market.pool)} › ${pct(quote.priceAfter)}` : "–"}
+          v={quote ? `${pct(market.pool)} › ${pct(quote.priceAfter)}` : "—"}
         />
-        <QRow k="Gap to Polymarket after" v={gapAfter != null ? pts(gapAfter) : "–"} />
+        <QRow k="Gap to Polymarket after" v={gapAfter != null ? pts(gapAfter) : "—"} />
       </dl>
 
       <button

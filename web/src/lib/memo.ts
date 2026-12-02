@@ -6,7 +6,11 @@
  *   registry records add "status": "opening" | "aligning" | "tracking" | "settled" | "manual".
  * Action (every keeper transaction):
  *   {"v":1,"k":"create|trade|settle|claim|deposit|redeem","m":"<market>","why":"…",
- *    "ref":<polymarket price>,"pool":<pool price before>,"after":<expected pool price after|null>}
+ *    "ref":<polymarket price|null>,"pool":<pool price before>,"after":<expected pool price after|null>}
+ *   ("ref" is null on maintenance memos sent while Polymarket's price was unavailable;
+ *   for group legs it is the normalized price, leg ref / sum of refs).
+ * Status change (latest one per market wins over the registry snapshot):
+ *   {"v":1,"k":"status","m":"<market>","status":"opening|aligning|tracking|settled|manual","why":"…"}
  */
 import type { ParsedTransactionWithMeta } from "@solana/web3.js";
 
@@ -19,6 +23,12 @@ export interface Mirror {
   g: string | null;
   label: string;
   status?: RegistryStatus;
+}
+
+export interface StatusMemo {
+  m: string;
+  status: RegistryStatus;
+  why: string;
 }
 
 export interface ActionMemo {
@@ -52,6 +62,14 @@ export function parseMirror(v: unknown): Mirror | null {
     label: str(v.label) ?? "",
     status: status && STATUSES.includes(status) ? (status as RegistryStatus) : undefined,
   };
+}
+
+export function parseStatus(v: unknown): StatusMemo | null {
+  if (!isObj(v) || v.v !== 1 || v.k !== "status") return null;
+  const m = str(v.m);
+  const status = str(v.status);
+  if (!m || !status || !STATUSES.includes(status)) return null;
+  return { m, status: status as RegistryStatus, why: str(v.why) ?? "" };
 }
 
 export function parseAction(v: unknown): ActionMemo | null {

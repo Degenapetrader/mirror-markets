@@ -94,7 +94,10 @@ export function quality(p: Price, c: Pick<Config,"staleSecs"|"maxSpread">, now =
   return null;
 }
 // PONG advances observedAt, but cannot postpone the independent REST check.
-type Book = (Price | { time: number }) & { checkedAt?: number };
+type Book = (Price | { time: number }) & { checkedAt?: number; rest?:Price; ws?:Price };
+function conflicts(a:Price,b:Price|undefined) {
+  return b!==undefined && a.time===b.time && (a.bid!==b.bid || a.ask!==b.ask || a.mid!==b.mid);
+}
 export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: Set<string>) {
   for (const event of Array.isArray(raw) ? raw : [raw]) {
     const e = object(event);
@@ -104,11 +107,18 @@ export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: 
       const time = bookTime(e.timestamp);
       const previous = cache.get(token);
       if (time > Date.now()+clockSkewMs || (previous?.time ?? 0) > time) return;
+      const rest=previous?.rest?.time===time ? previous.rest : undefined;
       try {
         const p=parse();
+        if (conflicts(p,rest)) {
+          cache.set(token,{time,rest,ws:p,checkedAt:previous?.checkedAt});return;
+        }
         const unchanged=previous && "mid" in previous && previous.time===time && previous.bid===p.bid && previous.ask===p.ask;
-        cache.set(token,{...p,checkedAt:unchanged ? previous.checkedAt ?? p.observedAt : p.observedAt});
-      } catch { cache.set(token,previous && !("mid" in previous) ? {...previous,time} : {time}); }
+        cache.set(token,{...p,rest,ws:p,checkedAt:unchanged ? previous.checkedAt ?? p.observedAt : p.observedAt});
+      } catch {
+        const invalid=previous && !("mid" in previous) ? {...previous,time} : {time};
+        cache.set(token,rest ? {...invalid,rest,ws:undefined} : invalid);
+      }
     }
     if (e.event_type === "book") update(e.asset_id, () => parseBook(e));
     if (e.event_type === "price_change") {
@@ -183,7 +193,7 @@ export class Polymarket {
     ws.on("close", () => {
       clearInterval(this.ping);
       this.socket = undefined;
-      for (const [token,b] of this.cache) this.cache.set(token,{time:b.time});
+      for (const [token,b] of this.cache) this.cache.set(token,{time:b.time,rest:b.rest,ws:b.ws});
       if (this.stopped || !this.tokens.size) return;
       this.reconnect = setTimeout(() => { this.reconnect = undefined; this.connect(); }, this.backoff);
       this.backoff = Math.min(this.c.loopSecs*1000, this.backoff*2);
@@ -200,7 +210,7 @@ export class Polymarket {
     this.tokens = next;
     this.connect();
   }
-  async price(token: string) {
+  async price(token: string):Promise<Price> {
     const live = this.cache.get(token);
     const now=Date.now();
     if (live?.checkedAt!==undefined) {
@@ -209,26 +219,38 @@ export class Polymarket {
         throw new Error("Waiting for next REST book check");
       }
       // Make a quiet book unavailable until REST validates it, including on fetch failure.
-      this.cache.set(token,{time:live.time,checkedAt:now});
-    } else if (live && "mid" in live) this.cache.set(token,{time:live.time});
+      this.cache.set(token,{time:live.time,rest:live.rest,ws:live.ws,checkedAt:now});
+    } else if (live && "mid" in live) this.cache.set(token,{time:live.time,rest:live.rest,ws:live.ws});
     const q = "?token_id=" + encodeURIComponent(token);
     const atRequest=this.cache.get(token);
     const book = await this.get("https://clob.polymarket.com/book"+q);
     if (object(book).asset_id !== token) throw new Error("CLOB asset mismatch");
     const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
     if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
-    if (latest && latest!==atRequest && latest.time===time) {
-      if ("mid" in latest) return latest;
-      throw new Error("REST book predates invalidation");
-    }
+    const intervening=latest && latest!==atRequest && latest.time===time;
+    const interveningQuote=intervening && "mid" in latest ? latest : undefined;
+    if (intervening && !interveningQuote) throw new Error("REST book predates invalidation");
     if (latest && latest.time > time) {
       if ("mid" in latest && latest.checkedAt!==undefined) return latest;
       throw new Error("REST book predates invalidation");
     }
     const subscribed=this.tokens.has(token) || !!(atRequest && latest),checkedAt=latest?.checkedAt;
-    if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
-    const p=parseBook(book);
-    if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
+    const ws=latest?.ws?.time===time ? latest.ws : undefined;
+    let p:Price;
+    try {p=parseBook(book);} catch (error) {
+      if (interveningQuote) return interveningQuote;
+      if (subscribed) this.cache.set(token,{time,ws,rest:latest?.rest?.time===time ? latest.rest : undefined,checkedAt});
+      throw error;
+    }
+    if (conflicts(p,ws)) {
+      this.cache.set(token,{time,rest:p,ws,checkedAt});
+      throw new Error("Book awaiting validation");
+    }
+    if (interveningQuote) {
+      if (ws) this.cache.set(token,{...interveningQuote,rest:p});
+      return interveningQuote;
+    }
+    if (subscribed) this.cache.set(token,{...p,rest:p,ws,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
     return p;
   }
   cached(token:string) {

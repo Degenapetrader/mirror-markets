@@ -79,6 +79,7 @@ for (const [outcome,title] of Object.entries({
     {confirmationStatus:"confirmed",slot:(ch.account(m).pending?.fast?.triggerSlot ?? 100)+1,confirmations:1,err:null} : null]});
   ch.rpc.getEpochInfo=async()=>({absoluteSlot:190,blockHeight:finished ? expiry+1 : 100,epoch:0,slotIndex:0,slotsInEpoch:300});
   ch.rpc.getFirstAvailableBlock=async()=>0;
+  ch.rpc.getMinimumLedgerSlot=async()=>0;
   ch.balances=async(k,s=ch.confirmationSlot(m))=>{
     balanceReads++;
     const b={yes:0,no:0,usdc:25e6};ch.onBalances?.(k.toBase58(),b,s);return b;

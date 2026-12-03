@@ -156,19 +156,50 @@ test("failed REST-only revalidation invalidates cached odds and preserves a conc
   reply(new Response(null,{status:503}));await assert.rejects(checking);
   assert.equal(pm.cached("101").mid,.60);
 });
-test("an equal-timestamp REST reply preserves a later WS book or invalidation",async t=>{
+test("an equal-timestamp REST reply preserves an agreeing WS book or a later invalidation",async t=>{
   const pm=new Polymarket(config({})), timestamp=Date.now();pm.close();pm.subscribe(["101"]);
   let complete!:(response:Response)=>void;
   t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{complete=resolve;}));
   for (const invalid of [true,false]) {
     const pending=pm.usable("101");
-    updateBooks(pm["cache"],{...book,timestamp,asks:invalid ? [] : [{price:".62",size:"1"}]});
+    updateBooks(pm["cache"],{...book,timestamp,asks:invalid ? [] : book.asks});
     complete(Response.json({...book,timestamp}));
     if (invalid) {
       await assert.rejects(pending,/invalidation/);
       assert.throws(()=>pm.cached("101"),/awaiting validation/);
     } else {
-      assert.equal((await pending).mid,.60);assert.equal(pm.cached("101").mid,.60);
+      assert.equal((await pending).mid,.59);assert.equal(pm.cached("101").mid,.59);
     }
+  }
+});
+test("same-timestamp REST and WS conflicts hide the quote in either arrival order",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:Number(book.timestamp)});
+  let reply!:(response:Response)=>void;
+  t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{reply=resolve;}));
+  for (const order of ["REST first","WS during REST revalidation","WS during REST","quiet WS before REST"]) {
+    const c=config({}),pm=new Polymarket(c);pm.close();pm.subscribe(["101"]);
+    const timestamp=Date.now(),rest={...book,timestamp};
+    // Different executable levels, even though both midpoints are 0.59.
+    const ws={...rest,bids:[{price:".57",size:"1"}],asks:[{price:".61",size:"1"}]};
+    if (order==="REST first" || order==="WS during REST revalidation") {
+      const first=pm.usable("101");reply(Response.json(rest));await first;
+      const rechecking=order==="WS during REST revalidation" ? pm.usable("101") : undefined;
+      updateBooks(pm["cache"],ws);
+      assert.throws(()=>pm.cached("101"),/awaiting validation/);
+      if (rechecking) {reply(Response.json(rest));await assert.rejects(rechecking);}
+    } else {
+      if (order==="quiet WS before REST") {
+        updateBooks(pm["cache"],ws);t.mock.timers.tick(c.staleSecs*500);
+      }
+      const pending=pm.usable("101");
+      if (order==="WS during REST") updateBooks(pm["cache"],ws);
+      reply(Response.json(rest));await assert.rejects(pending);
+    }
+    assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    updateBooks(pm["cache"],ws);assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    if (order==="REST first") {
+      const corroborated=pm.usable("101");reply(Response.json(ws));await corroborated;
+    } else updateBooks(pm["cache"],{...ws,timestamp:timestamp+1});
+    assert.equal(pm.cached("101").ask,.61);
   }
 });

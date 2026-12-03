@@ -239,16 +239,17 @@ export class Chain {
     if (recoverExposure) await this.recoverExposure(m);
     const p = this.state.accounts[m]?.pending;
     if (!p) return;
-    const lookup = () => this.rpc.getSignatureStatuses([p.signature],{searchTransactionHistory:true});
-    let s = (await lookup()).value[0];
-    if (!s) {
+    const lookup = (searchTransactionHistory:boolean) => this.rpc.getSignatureStatuses([p.signature],{searchTransactionHistory});
+    let s = (await lookup(false)).value[0];
+    if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) {
       const root = await this.rpc.getEpochInfo("finalized");
       if (root.blockHeight === undefined || root.blockHeight <= p.lastValidBlockHeight)
         throw new Error("Confirmation pending " + p.signature);
-      const seen = await lookup();
+      const seen = await lookup(true);
       s = seen.value[0];
       if (!s && seen.context.slot >= root.absoluteSlot) {
-        const pruned = await this.rpc.getFirstAvailableBlock() > p.slot;
+        const [firstBlock,minimumSlot]=await Promise.all([this.rpc.getFirstAvailableBlock(),this.rpc.getMinimumLedgerSlot()]);
+        const pruned = Math.max(firstBlock,minimumSlot) > p.slot;
         // Pruned history cannot prove a buy was dropped. Retain its gross debit, never an uncertain credit.
         let debit=pruned && p.cost>0;
         let expected=p.expectedDeposit;

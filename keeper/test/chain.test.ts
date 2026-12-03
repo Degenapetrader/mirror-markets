@@ -224,12 +224,18 @@ test("ambiguous send reserves the spend across restart until confirmed, without 
   };
   await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/connection lost/);
   const restored = new Chain(c,key,file); await restored.load();
-  restored.rpc.getEpochInfo = async()=>({absoluteSlot:9,blockHeight:9,epoch:0,slotIndex:9,slotsInEpoch:100});
-  restored.rpc.getSignatureStatuses = async()=>({context:{slot:1},value:[null]});
+  let confirmed=false,height=9;
+  restored.rpc.getEpochInfo = async()=>({absoluteSlot:height,blockHeight:height,epoch:0,slotIndex:height,slotsInEpoch:200});
+  restored.rpc.getSignatureStatuses = async(_,opts)=>{
+    if (opts?.searchTransactionHistory) throw Object.assign(new Error("Transaction history is not available"),{code:-32011});
+    assert.equal(opts?.searchTransactionHistory,false);
+    return {context:{slot:2},value:[confirmed ? {slot:2,confirmations:1,confirmationStatus:"confirmed",err:null} : null]};
+  };
   await assert.rejects(restored.ready(m.toBase58()),/pending/);
   await assert.rejects(restored.send(buy,ixs,{cost:100,align:100}),/pending/);
-  restored.rpc.getSignatureStatuses = async()=>({context:{slot:2},value:[{slot:2,confirmations:1,
-    confirmationStatus:"confirmed",err:null}]});
+  height=restored.account(buy.m).pending!.lastValidBlockHeight+1;
+  await assert.rejects(restored.ready(buy.m),{code:-32011});assert.equal(restored.reservedCash(),100);
+  confirmed=true;
   await restored.ready(m.toBase58()); await restored.ready(m.toBase58());
   assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2,signingExpiry:100,landedSignatures:{[ch.account(m.toBase58()).pending!.signature]:100}}); assert.equal(sends,1);
 });
@@ -336,18 +342,20 @@ test("pruned initial and follow-up deposits debit only when their expected LP to
     ch.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
     ch.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[null]});
     ch.rpc.getFirstAvailableBlock=async()=>50;
+    ch.rpc.getMinimumLedgerSlot=async()=>0;
     ch.lp=async(_,slot)=>{assert.equal(slot,120);return {collateralDeposited:{toNumber:()=>previous+(landed?2000:0)}} as LpPositionAccount;};
     await ch.ready(m.toBase58());
     assert.equal(ch.account(buy.m).exposure,landed?2000:0);assert.equal(ch.account(buy.m).pending,undefined);
   }
 });
-test("expired ambiguous buys retain their budget when transaction history was pruned",async t=>{
+test("expired ambiguous buys retain their budget when the minimum ledger slot exceeds the signing slot",async t=>{
   const {ch,m,buy,ixs} = await setup(t);
   ch.rpc.sendRawTransaction = async()=>{throw new Error("connection lost");};
   await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/connection lost/);
   ch.rpc.getSignatureStatuses = async()=>({context:{slot:110},value:[null]});
   ch.rpc.getEpochInfo = async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
-  ch.rpc.getFirstAvailableBlock = async()=>50;
+  ch.rpc.getFirstAvailableBlock = async()=>0;
+  ch.rpc.getMinimumLedgerSlot = async()=>ch.account(buy.m).pending!.slot+1;
   await assert.rejects(ch.ready(m.toBase58()),/pending/); assert.ok(ch.account(m.toBase58()).pending);
   ch.rpc.getSignatureStatuses = async()=>({context:{slot:120},value:[null]});
   await ch.ready(m.toBase58());
@@ -398,10 +406,17 @@ test("expired polling leaves pending; independent concurrent journal writes surv
   assert.ok(restored.account(second.m).pending);assert.equal(restored.account(buy.m).pending?.cost,100);
   restored.rpc.getEpochInfo=async()=>({absoluteSlot:900,blockHeight:102,epoch:0,slotIndex:900,slotsInEpoch:1000});
   restored.rpc.getFirstAvailableBlock=async()=>0;
+  restored.rpc.getMinimumLedgerSlot=async()=>restored.account(buy.m).pending!.slot;
+  const lookups:boolean[]=[];
   restored.rpc.getSignatureStatuses=async(_,opts)=>{
-    assert.equal(opts?.searchTransactionHistory,true);return {context:{slot:901},value:[null]};
+    lookups.push(opts!.searchTransactionHistory);
+    return {context:{slot:901},value:[null]};
   };
   await restored.ready(buy.m); assert.equal(restored.account(buy.m).pending,undefined);
+  assert.deepEqual(lookups,[false,true]);assert.equal(restored.account(buy.m).exposure,0);
+  restored.rpc.getSignatureStatuses=async(_,opts)=>({context:{slot:901},value:[{
+    slot:75,confirmations:1,err:null,confirmationStatus:opts?.searchTransactionHistory ? "confirmed" : "processed"}]});
+  await restored.ready(second.m);assert.equal(restored.account(second.m).confirmedSlot,75);
 });
 test("a stalled confirmation RPC times out with its debit reserved",async t=>{
   const {ch,buy,ixs}=await setup(t);

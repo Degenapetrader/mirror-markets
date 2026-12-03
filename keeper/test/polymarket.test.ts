@@ -205,6 +205,54 @@ test("same-timestamp REST and WS conflicts hide the quote in either arrival orde
     assert.equal(pm.cached("101").ask,.61);
   }
 });
+test("conflicting levels from the same source block the timestamp even after a matching replay",async t=>{
+  const time=Number(book.timestamp),changed={...book,bids:[{price:".57",size:"1"}],asks:[{price:".61",size:"1"}]};
+  t.mock.timers.enable({apis:["Date"],now:time});
+  let response=book;
+  t.mock.method(globalThis,"fetch",async()=>Response.json(response));
+  for (const source of ["ws","rest"]) {
+    const pm=new Polymarket(config({}));pm.close();pm.subscribe(["101"]);
+    if (source==="ws") {
+      updateBooks(pm["cache"],book);assert.equal(pm.cached("101").bid,.58);
+      updateBooks(pm["cache"],changed);
+    } else {
+      response=book;assert.equal((await pm.usable("101")).bid,.58);
+      response=changed;await assert.rejects(pm.usable("101"));
+    }
+    assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    updateBooks(pm["cache"],changed);response=changed;await assert.rejects(pm.usable("101"));
+    assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    response={...changed,timestamp:time+1};assert.equal((await pm.usable("101")).bid,.57);
+  }
+});
+test("a WS replay after failed REST validation stays hidden until REST validates or WS advances",async t=>{
+  const c=config({}),time=Number(book.timestamp);
+  t.mock.timers.enable({apis:["Date"],now:time});
+  let fail=false;
+  t.mock.method(globalThis,"fetch",async()=>fail ? new Response(null,{status:503}) : Response.json(book));
+  for (const initial of ["rest","ws"]) for (const recovery of ["rest","ws"]) {
+    const pm=new Polymarket(c);pm.close();pm.subscribe(["101"]);fail=false;
+    if (initial==="rest") await pm.usable("101");
+    else {updateBooks(pm["cache"],book);t.mock.timers.tick(c.staleSecs*500);}
+    fail=true;await assert.rejects(pm.usable("101"),/503/);
+    updateBooks(pm["cache"],book);assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    if (recovery==="ws") updateBooks(pm["cache"],{...book,timestamp:time+1});
+    else {t.mock.timers.tick(c.staleSecs*500);fail=false;await pm.usable("101");}
+    assert.equal(pm.cached("101").time,recovery==="ws" ? time+1 : time);
+  }
+});
+test("a late failed REST check cannot expose an overlapping response through a tied WS replay",async t=>{
+  const pm=new Polymarket(config({})),current={...book,timestamp:Date.now()};
+  pm.close();pm.subscribe(["101"]);
+  let reply!:(r:Response)=>void;
+  t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{reply=resolve;}));
+  const first=pm.usable("101"),completeFirst=reply,second=pm.usable("101");
+  reply(Response.json(current));await assert.rejects(second,/awaiting validation/);
+  completeFirst(new Response(null,{status:503}));await assert.rejects(first,/503/);
+  assert.throws(()=>pm.cached("101"),/awaiting validation/);
+  updateBooks(pm["cache"],current);assert.throws(()=>pm.cached("101"),/awaiting validation/);
+  const valid=pm.usable("101");reply(Response.json(current));assert.equal((await valid).mid,.59);
+});
 test("an identical WS replay cannot validate a book during its REST check",async t=>{
   const c=config({}),timestamp=Number(book.timestamp);
   t.mock.timers.enable({apis:["Date"],now:timestamp});

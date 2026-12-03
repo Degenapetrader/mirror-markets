@@ -104,8 +104,12 @@ for (const [outcome,title] of Object.entries({
   frame({id:1,result:42});
   const notice=(slot:number,bytes=data,subscription=42)=>frame({method:"accountNotification",params:{subscription,result:{
     context:{slot},value:{owner:c.program,data:[bytes,"base64"]}}}});
-  const book=(mid:number,id=token)=>updateBooks(pm["cache"],{event_type:"price_change",timestamp:Date.now(),
-    price_changes:[{asset_id:id,best_bid:mid-.01,best_ask:mid+.01}]});
+  let bookTime=Date.now();
+  const book=(mid:number,id=token)=>{
+    bookTime=Math.max(Date.now(),bookTime+1);
+    updateBooks(pm["cache"],{event_type:"price_change",timestamp:bookTime,
+      price_changes:[{asset_id:id,best_bid:mid-.01,best_ask:mid+.01}]});
+  };
   const otherData=(await coder.encode("market",{...pool,reserveNo:fixed(20e6)})).toString("base64");
   book(.62);feed.source(m,true);await ch.balances(key);await ch.refreshSol();
   ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);ch.onBalances!(m,{yes:1,no:1,usdc:0},9);

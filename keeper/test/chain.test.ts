@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { Connection, Keypair, SendTransactionError, Transaction } from "@solana/web3.js";
@@ -392,7 +392,7 @@ test("expired ambiguous buys debit once the absence lookup covers the finalized 
   await ch.ready(m.toBase58());
   assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:120,signingExpiry:100});
 });
-test("an observed failure exempts only that signature from an absent-signature debit after restart",async t=>{
+test("processed failure during reconciliation and a legacy failedSignature cannot waive the debit after restart",async t=>{
   const {ch,key,c,file,buy,ixs}=await setup(t);
   ch.rpc.sendRawTransaction=async()=>{throw new Error("connection lost");};
   await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/connection lost/);
@@ -403,17 +403,16 @@ test("an observed failure exempts only that signature from an absent-signature d
   };
   ch.rpc.getEpochInfo=async()=>({absoluteSlot:80,blockHeight:80,epoch:0,slotIndex:80,slotsInEpoch:200});
   await assert.rejects(ch.ready(buy.m),/pending/);assert.equal(ch.reservedCash(),100);
+  const legacy=JSON.parse(await readFile(file,"utf8"));
+  assert.equal(legacy.accounts[buy.m].failedSignature,undefined);
+  legacy.accounts[buy.m].failedSignature=exact;await writeFile(file,JSON.stringify(legacy));
   const restored=new Chain(c,key,file);await restored.load();
   restored.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[null]});
   restored.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
-  await restored.ready(buy.m);assert.equal(restored.account(buy.m).exposure,0);assert.equal(restored.reservedCash(),0);
-  await ch.load();ch.rpc.getEpochInfo=restored.rpc.getEpochInfo;ch.rpc.getSignatureStatuses=restored.rpc.getSignatureStatuses;
-  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:120},value:{blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:109}});
-  await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/connection lost/);
-  assert.notEqual(ch.account(buy.m).pending!.signature,exact);
-  await ch.ready(buy.m);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).alignedSpend,100);
+  await restored.ready(buy.m);await restored.ready(buy.m);assert.equal(restored.reservedCash(),0);
+  assert.equal(restored.account(buy.m).exposure,100);assert.equal(restored.account(buy.m).alignedSpend,100);
 });
-test("a failure seen by the send poll survives until expired-signature accounting",async t=>{
+test("a processed failure seen by the send poll still debits an absent signature after expiry",async t=>{
   const {ch,buy,ixs}=await setup(t);
   ch.rpc.sendRawTransaction=async()=>"sent";
   ch.rpc.getBlockHeight=async()=>101;
@@ -424,7 +423,23 @@ test("a failure seen by the send poll survives until expired-signature accountin
   await assert.rejects(ch.send(buy,ixs,{cost:100}),/pending/);assert.equal(ch.reservedCash(),100);
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[null]});
   ch.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
-  await ch.ready(buy.m);assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).exposure,0);
+  await ch.ready(buy.m);assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).exposure,100);
+});
+test("confirmed and finalized failures waive the debit on send polling and reconciliation",async t=>{
+  for (const confirmationStatus of ["confirmed","finalized"] as const) {
+    const {ch,buy,ixs}=await setup(t);
+    ch.rpc.getSignatureStatuses=async signatures=>{
+      assert.deepEqual(signatures,[ch.account(buy.m).pending!.signature]);
+      return {context:{slot:98},value:[{slot:98,err:"AccountInUse",confirmationStatus,confirmations:1}]};
+    };
+    ch.rpc.sendRawTransaction=async()=>"sent";
+    await assert.rejects(ch.send(buy,ixs,{cost:100}),/Transaction failed/);
+    assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).exposure,0);
+    ch.rpc.sendRawTransaction=async()=>{throw new Error("connection lost");};
+    await assert.rejects(ch.send(buy,ixs,{cost:100}),/connection lost/);
+    assert.equal(ch.reservedCash(),100);await ch.ready(buy.m);
+    assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).exposure,0);
+  }
 });
 test("confirmation backs off on 429, credits once and pins balance reads to confirmation",async t=>{
   const {ch,m,buy,ixs}=await setup(t); let polls=0;

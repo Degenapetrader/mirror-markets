@@ -200,10 +200,6 @@ export class Chain {
     if (!flag.outside) await this.save(m,a=>({...a!,deposit_infeasible:{...flag,outside:true}}));
     return true;
   }
-  private async noteFailure(m:string,p:Pending) {
-    if (this.state.accounts[m]?.failedSignature!==p.signature)
-      await this.save(m,a=>a?.pending===p ? {...a,failedSignature:p.signature} : a!);
-  }
   private async finish(m: string, p: Pending, success: boolean, slot?: number,expired=false,height?:number) {
     let settled:Pending|undefined;
     const landed=!expired && slot!==undefined;
@@ -212,8 +208,7 @@ export class Chain {
     await this.save(m,a=>{
       if (!a) throw new Error("Missing pending account");
       if (a.pending !== p) return a;
-      const {pending,failedSignature,...rest} = a;
-      if (expired && failedSignature===p.signature) success=false;
+      const {pending,failedSignature,...rest} = a; // Discard the legacy marker, which recorded processed errors.
       settled=pending;
       const signingExpiry=Math.max(this.signingWindow(a),p.lastValidBlockHeight);
       const signatures=this.windowSignatures(a,signingExpiry);
@@ -255,7 +250,6 @@ export class Chain {
     const lookup = (searchTransactionHistory:boolean) => this.rpc.getSignatureStatuses([p.signature],{searchTransactionHistory});
     let s = (await lookup(false)).value[0];
     if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) {
-      if (s?.err) await this.noteFailure(m,p);
       const root = await this.rpc.getEpochInfo("finalized");
       if (root.blockHeight === undefined || root.blockHeight <= p.lastValidBlockHeight)
         throw new Error("Confirmation pending " + p.signature);
@@ -269,10 +263,7 @@ export class Chain {
         return;
       }
     }
-    if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) {
-      if (s?.err) await this.noteFailure(m,p);
-      throw new Error("Confirmation pending " + p.signature);
-    }
+    if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) throw new Error("Confirmation pending " + p.signature);
     await this.finish(m,p,!s.err,s.slot);
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options:SendOptions = {}) {
@@ -405,7 +396,6 @@ export class Chain {
               if (!reply) break;
               const s = reply.value[0];
               if (s && ["confirmed","finalized"].includes(s.confirmationStatus ?? "")) { confirmed=s; break; }
-              if (s?.err) await this.noteFailure(m,pending);
             } catch (e) { log("confirmation_rpc_error",{signature,reason:providerReason(e,this.c.rpc)}); }
             try {
               const height = await Promise.race([timeout,this.rpc.getBlockHeight("confirmed")]);

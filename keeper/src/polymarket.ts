@@ -108,25 +108,26 @@ export function quality(p: Price, c: Pick<Config,"staleSecs"|"maxSpread">, now =
   return null;
 }
 // PONG advances observedAt, but cannot postpone the independent REST check.
-type Book = (Price | {time:number}) & {rest?:Observation;ws?:Observation;blockedThrough?:number;
+type Book = (Price | {time:number}) & {rest?:Observation;ws?:Observation;blockedThrough?:number;restFailed?:boolean;
   pending?:{count:number};checkedAt?:number};
 function record(previous:Book|undefined,source:"rest"|"ws",o:Observation):Book {
-  const last=previous?.[source],other=source==="ws" ? previous?.rest : previous?.ws;
+  const last=previous?.[source];
   if (last && o.time<last.time) return previous!;
   const quote=executable(o),pending=previous?.pending;
-  const conflict=other?.time===o.time && (other.bid!==o.bid || other.ask!==o.ask);
+  const conflict=[previous?.rest,previous?.ws].some(prior=>prior?.time===o.time && (prior.bid!==o.bid || prior.ask!==o.ask));
   const ambiguous=!quote || conflict || (source==="ws" && !!pending?.count);
   const blockedThrough=Math.max(previous?.blockedThrough ?? 0,ambiguous ? o.time : 0);
   if (previous && o.time<previous.time) return {...previous,[source]:o,blockedThrough};
 
-  const eligible=quote && o.time>blockedThrough;
+  const failedReplay=source==="ws" && previous?.restFailed && o.time===previous.time;
+  const eligible=quote && o.time>blockedThrough && !failedReplay;
   let checkedAt=previous?.checkedAt;
   if (source==="ws" && !pending?.count) {
     if (!eligible) {
       if (previous && "mid" in previous) checkedAt=undefined;
     } else if (checkedAt===undefined || last?.time!==o.time || last.bid!==o.bid || last.ask!==o.ask) checkedAt=o.observedAt;
   }
-  return {...(eligible ? quote : {time:o.time}),rest:previous?.rest,ws:previous?.ws,[source]:o,blockedThrough,pending,checkedAt};
+  return {...(eligible ? quote : {time:o.time}),rest:previous?.rest,ws:previous?.ws,[source]:o,blockedThrough,restFailed:failedReplay,pending,checkedAt};
 }
 export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: Set<string>) {
   for (const event of Array.isArray(raw) ? raw : [raw]) {
@@ -211,7 +212,7 @@ export class Polymarket {
     ws.on("close", () => {
       clearInterval(this.ping);
       this.socket = undefined;
-      for (const [token,b] of this.cache) this.cache.set(token,{time:b.time,rest:b.rest,ws:b.ws,blockedThrough:b.blockedThrough,pending:b.pending});
+      for (const [token,b] of this.cache) this.cache.set(token,{time:b.time,rest:b.rest,ws:b.ws,blockedThrough:b.blockedThrough,restFailed:b.restFailed,pending:b.pending});
       if (this.stopped || !this.tokens.size) return;
       this.reconnect = setTimeout(() => { this.reconnect = undefined; this.connect(); }, this.backoff);
       this.backoff = Math.min(this.c.loopSecs*1000, this.backoff*2);
@@ -249,6 +250,11 @@ export class Polymarket {
       if (o.time<latest.time) throw new Error("REST book predates current observation");
       if (!("mid" in result) || pending.count>1) throw new Error("Book awaiting validation");
       return result;
+    } catch (error) {
+      const latest=this.cache.get(token);
+      if (latest?.pending===pending) this.cache.set(token,{time:latest.time,rest:latest.rest,ws:latest.ws,
+        blockedThrough:latest.blockedThrough,restFailed:true,pending,checkedAt:latest.checkedAt});
+      throw error;
     } finally {pending.count--;}
   }
   cached(token:string) {

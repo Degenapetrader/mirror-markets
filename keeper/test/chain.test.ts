@@ -234,10 +234,38 @@ test("ambiguous send reserves the spend across restart until confirmed, without 
   await assert.rejects(restored.ready(m.toBase58()),/pending/);
   await assert.rejects(restored.send(buy,ixs,{cost:100,align:100}),/pending/);
   height=restored.account(buy.m).pending!.lastValidBlockHeight+1;
-  await assert.rejects(restored.ready(buy.m),{code:-32011});assert.equal(restored.reservedCash(),100);
   confirmed=true;
   await restored.ready(m.toBase58()); await restored.ready(m.toBase58());
   assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2,signingExpiry:100,landedSignatures:{[ch.account(m.toBase58()).pending!.signature]:100}}); assert.equal(sends,1);
+});
+test("explicit history unavailability after finalized expiry consumes the reservation conservatively",async t=>{
+  const {ch,buy,ixs}=await setup(t);
+  ch.rpc.sendRawTransaction=async()=>{throw new Error("submission timeout");};
+  let height=100,code=-32011,detail="Transaction history is not available from this node";
+  ch.rpc.getEpochInfo=async commitment=>{
+    assert.equal(commitment,"finalized");
+    return {absoluteSlot:120,blockHeight:height,epoch:0,slotIndex:120,slotsInEpoch:200};
+  };
+  let historyCalls=0;
+  t.mock.method(globalThis,"fetch",async (_:unknown,init:RequestInit)=>{
+    const req=JSON.parse(init.body as string);assert.equal(req.method,"getSignatureStatuses");
+    if (!req.params[1].searchTransactionHistory)
+      return Response.json({jsonrpc:"2.0",id:req.id,result:{context:{slot:120},value:[null]}});
+    historyCalls++;
+    return Response.json({jsonrpc:"2.0",id:req.id,error:{code,message:detail}});
+  });
+  await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/timeout/);
+  await assert.rejects(ch.ready(buy.m),/pending/);assert.equal(historyCalls,0);
+  height++;code=429;detail="rate limited";
+  await assert.rejects(ch.ready(buy.m),/429/);assert.equal(ch.reservedCash(),100);
+  code=-32011;detail="unavailable";
+  await ch.ready(buy.m);await ch.ready(buy.m);
+  assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).pending,undefined);
+  assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).alignedSpend,100);
+  code=-32602;detail="Transaction history is not available on this node";
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:120},value:{blockhash:ch.client.marketPda(3).toBase58(),lastValidBlockHeight:101}});
+  await assert.rejects(ch.send({...buy,k:"redeem"},ixs,{cost:-50}),/timeout/);
+  height++;await ch.ready(buy.m);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).pending,undefined);
 });
 test("swap signing and its persisted reservation use the final prepared amount and output floor",async t=>{
   const {ch,key,c,file,m,buy,ixs}=await setup(t);
@@ -340,7 +368,10 @@ test("pruned initial and follow-up deposits debit only when their expected LP to
     ch.rpc.sendRawTransaction=async()=>{throw new Error("timeout");};
     await assert.rejects(ch.send({...buy,k:"deposit"},ixs,{cost:2000,expectedDeposit:previous+2000}),/timeout/);
     ch.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
-    ch.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[null]});
+    ch.rpc.getSignatureStatuses=async(_,opts)=>{
+      if (previous && opts?.searchTransactionHistory) throw Object.assign(new Error("history unavailable"),{code:-32011});
+      return {context:{slot:120},value:[null]};
+    };
     ch.rpc.getFirstAvailableBlock=async()=>50;
     ch.rpc.getMinimumLedgerSlot=async()=>0;
     ch.lp=async(_,slot)=>{assert.equal(slot,120);return {collateralDeposited:{toNumber:()=>previous+(landed?2000:0)}} as LpPositionAccount;};

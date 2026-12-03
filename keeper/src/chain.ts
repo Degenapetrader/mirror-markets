@@ -33,6 +33,11 @@ export const log = (event: string, fields: Record<string, unknown> = {}) =>
   }));
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+function historyUnavailable(error:unknown) {
+  const e=error as {code?:unknown;message?:unknown}|null;
+  return e?.code===-32011 || (typeof e?.message==="string" &&
+    /\b(?:transaction history(?: search)?|searchTransactionHistory) (?:is )?(?:not available|unavailable|disabled|not enabled|not supported)\b/i.test(e.message));
+}
 async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
   const limit=AbortSignal.timeout(20_000);
   const host=new URL(input instanceof Request ? input.url : input.toString()).host;
@@ -49,6 +54,8 @@ async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
       (code===-32002 || (Array.isArray(error.data?.logs) && error.data.logs.length>0));
     const reason=host+(code===undefined ? " HTTP "+response.status : " RPC "+code);
     if (rejection) throw new SolanaJSONRPCError({code:-32002,message:reason});
+    if (request?.method==="getSignatureStatuses" && request.params?.[1]?.searchTransactionHistory && request.id===reply.id &&
+        historyUnavailable(error)) throw new SolanaJSONRPCError({code:-32011,message:reason});
     throw new Error(reason);
   }
   return response;
@@ -245,11 +252,17 @@ export class Chain {
       const root = await this.rpc.getEpochInfo("finalized");
       if (root.blockHeight === undefined || root.blockHeight <= p.lastValidBlockHeight)
         throw new Error("Confirmation pending " + p.signature);
-      const seen = await lookup(true);
-      s = seen.value[0];
-      if (!s && seen.context.slot >= root.absoluteSlot) {
-        const [firstBlock,minimumSlot]=await Promise.all([this.rpc.getFirstAvailableBlock(),this.rpc.getMinimumLedgerSlot()]);
-        const pruned = Math.max(firstBlock,minimumSlot) > p.slot;
+      const seen = await lookup(true).catch(error=>{
+        if (!historyUnavailable(error)) throw error;
+        return null;
+      });
+      s = seen?.value[0] ?? null;
+      if (!s && (!seen || seen.context.slot >= root.absoluteSlot)) {
+        let pruned = seen===null;
+        if (seen) {
+          const [firstBlock,minimumSlot]=await Promise.all([this.rpc.getFirstAvailableBlock(),this.rpc.getMinimumLedgerSlot()]);
+          pruned = Math.max(firstBlock,minimumSlot) > p.slot;
+        }
         // Pruned history cannot prove a buy was dropped. Retain its gross debit, never an uncertain credit.
         let debit=pruned && p.cost>0;
         let expected=p.expectedDeposit;

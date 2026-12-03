@@ -72,9 +72,11 @@ function bookTime(ts: unknown) {
   if (!Number.isSafeInteger(time) || time <= 0) throw new Error("Invalid CLOB timestamp");
   return time;
 }
+class OneSidedBook extends Error {}
 function top(bid: number, ask: number, ts: unknown) {
   const time = bookTime(ts);
-  if (bid <= 0 || ask >= 1 || bid > ask) throw new Error("Invalid CLOB book");
+  if (bid <= 0 || ask >= 1) throw new OneSidedBook("Invalid CLOB book");
+  if (bid > ask) throw new Error("Invalid CLOB book");
   return { bid, ask, mid: (bid+ask)/2, time, observedAt: Date.now() };
 }
 export function parseBook(raw: unknown) {
@@ -83,7 +85,7 @@ export function parseBook(raw: unknown) {
     return list(rows).map(object).filter(l => decimal(l.size) > 0).map(l => decimal(l.price));
   }
   const bids = prices(b.bids), asks = prices(b.asks);
-  if (!bids.length || !asks.length) throw new Error("CLOB book is one-sided");
+  if (!bids.length || !asks.length) throw new OneSidedBook("CLOB book is one-sided");
   return top(Math.max(...bids), Math.min(...asks), b.timestamp);
 }
 export type Price = ReturnType<typeof parseBook>;
@@ -94,7 +96,7 @@ export function quality(p: Price, c: Pick<Config,"staleSecs"|"maxSpread">, now =
   return null;
 }
 // PONG advances observedAt, but cannot postpone the independent REST check.
-type Book = (Price | { time: number }) & { checkedAt?: number; rest?:Price; ws?:Price };
+type Book = (Price | { time: number }) & { checkedAt?: number; rest?:Price; ws?:Price; blocked?:"checking"|"one-sided" };
 function conflicts(a:Price,b:Price|undefined) {
   return b!==undefined && a.time===b.time && (a.bid!==b.bid || a.ask!==b.ask || a.mid!==b.mid);
 }
@@ -110,13 +112,24 @@ export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: 
       const rest=previous?.rest?.time===time ? previous.rest : undefined;
       try {
         const p=parse();
+        if (previous?.time===time) {
+          const baseline=previous.ws ?? rest;
+          const replay=previous.blocked==="checking" && baseline?.time===time && !conflicts(p,baseline) && !conflicts(p,rest);
+          if (replay || (previous.blocked==="one-sided" && (!rest || conflicts(p,rest)))) {
+            // Stage WS evidence on the existing marker so the current REST check can corroborate it.
+            previous.ws=p;return;
+          }
+        }
         if (conflicts(p,rest)) {
           cache.set(token,{time,rest,ws:p,checkedAt:previous?.checkedAt});return;
         }
         const unchanged=previous && "mid" in previous && previous.time===time && previous.bid===p.bid && previous.ask===p.ask;
         cache.set(token,{...p,rest,ws:p,checkedAt:unchanged ? previous.checkedAt ?? p.observedAt : p.observedAt});
-      } catch {
-        const invalid=previous && !("mid" in previous) ? {...previous,time} : {time};
+      } catch (error) {
+        if (error instanceof OneSidedBook) {
+          cache.set(token,{time,rest,blocked:"one-sided",checkedAt:previous && !("mid" in previous) ? previous.checkedAt : undefined});return;
+        }
+        const invalid=previous && !("mid" in previous) ? {...previous,time,blocked:previous.time===time ? previous.blocked : undefined} : {time};
         cache.set(token,rest ? {...invalid,rest,ws:undefined} : invalid);
       }
     }
@@ -193,7 +206,7 @@ export class Polymarket {
     ws.on("close", () => {
       clearInterval(this.ping);
       this.socket = undefined;
-      for (const [token,b] of this.cache) this.cache.set(token,{time:b.time,rest:b.rest,ws:b.ws});
+      for (const [token,b] of this.cache) this.cache.set(token,{time:b.time,rest:b.rest,ws:b.ws,blocked:b.blocked});
       if (this.stopped || !this.tokens.size) return;
       this.reconnect = setTimeout(() => { this.reconnect = undefined; this.connect(); }, this.backoff);
       this.backoff = Math.min(this.c.loopSecs*1000, this.backoff*2);
@@ -219,8 +232,8 @@ export class Polymarket {
         throw new Error("Waiting for next REST book check");
       }
       // Make a quiet book unavailable until REST validates it, including on fetch failure.
-      this.cache.set(token,{time:live.time,rest:live.rest,ws:live.ws,checkedAt:now});
-    } else if (live && "mid" in live) this.cache.set(token,{time:live.time,rest:live.rest,ws:live.ws});
+      this.cache.set(token,{time:live.time,rest:live.rest,ws:live.ws,blocked:live.blocked ?? "checking",checkedAt:now});
+    } else if (live && !live.blocked) this.cache.set(token,{time:live.time,rest:live.rest,ws:live.ws,blocked:"checking"});
     const q = "?token_id=" + encodeURIComponent(token);
     const atRequest=this.cache.get(token);
     const book = await this.get("https://clob.polymarket.com/book"+q);
@@ -229,21 +242,27 @@ export class Polymarket {
     if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
     const intervening=latest && latest!==atRequest && latest.time===time;
     const interveningQuote=intervening && "mid" in latest ? latest : undefined;
-    if (intervening && !interveningQuote) throw new Error("REST book predates invalidation");
     if (latest && latest.time > time) {
       if ("mid" in latest && latest.checkedAt!==undefined) return latest;
       throw new Error("REST book predates invalidation");
     }
     const subscribed=this.tokens.has(token) || !!(atRequest && latest),checkedAt=latest?.checkedAt;
     const ws=latest?.ws?.time===time ? latest.ws : undefined;
+    const blocked=latest?.time===time ? latest.blocked : undefined;
     let p:Price;
     try {p=parseBook(book);} catch (error) {
+      if (error instanceof OneSidedBook) {
+        if (subscribed) this.cache.set(token,{time,ws,checkedAt,blocked:"one-sided"});
+        throw error;
+      }
       if (interveningQuote) return interveningQuote;
-      if (subscribed) this.cache.set(token,{time,ws,rest:latest?.rest?.time===time ? latest.rest : undefined,checkedAt});
+      if (intervening) throw new Error("REST book predates invalidation");
+      if (subscribed) this.cache.set(token,{time,ws,rest:latest?.rest?.time===time ? latest.rest : undefined,checkedAt,blocked});
       throw error;
     }
-    if (conflicts(p,ws)) {
-      this.cache.set(token,{time,rest:p,ws,checkedAt});
+    if (intervening && !interveningQuote) throw new Error("REST book predates invalidation");
+    if (conflicts(p,ws) || (blocked==="one-sided" && !ws)) {
+      this.cache.set(token,{time,rest:p,ws,checkedAt,blocked});
       throw new Error("Book awaiting validation");
     }
     if (interveningQuote) {

@@ -70,7 +70,7 @@ interface Account { exposure: number; alignedSpend: number; confirmedSlot?: numb
   landedSignature?:string; // Older journals have no expiry for this signature.
   landedSignatures?:Record<string,number>; signingExpiry?:number;
   deposit_infeasible?:{price:number;outside:boolean} }
-type Journal = { wallet: string; program: string; accounts: Record<string,Account>; expiredThrough?:number; faucet?:{lastClaim:number;nextClaim:number} };
+type Journal = { wallet: string; program: string; accounts: Record<string,Account>; expiredThrough?:number; finalizedHeight?:number; faucet?:{lastClaim:number;nextClaim:number} };
 interface SendOptions {
   finalCheck?:()=>undefined; // A Promise cannot satisfy the broadcast gate.
   keepCash?:number;
@@ -152,6 +152,7 @@ export class Chain {
       const state = await readJson<Journal>(this.file);
       if (state.wallet !== this.state.wallet || state.program !== this.c.program) throw new Error("Journal identity mismatch");
       this.state = state;
+      this.finalizedHeight=Math.max(this.finalizedHeight,state.finalizedHeight ?? 0);
     } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
   }
   private async watch<T>(work:Promise<T>) {
@@ -174,6 +175,7 @@ export class Chain {
   }
   private save(m: string, update: (current: Account | undefined)=>Account|Promise<Account>, expiredThrough?:number) {
     return this.update(async s=>({...s,accounts:{...s.accounts,[m]:await update(s.accounts[m])},
+      ...(this.finalizedHeight>(s.finalizedHeight ?? 0) ? {finalizedHeight:this.finalizedHeight} : {}),
       ...(expiredThrough===undefined ? {} : {expiredThrough:Math.max(s.expiredThrough ?? 0,expiredThrough)})}));
   }
   private async recoverExposure(m:string) {
@@ -236,6 +238,9 @@ export class Chain {
   private signingWindow(a:Account) {
     return a.signingExpiry ?? Math.max(0,...Object.values(a.landedSignatures ?? {}));
   }
+  private blockhashExpired(lastValidBlockHeight:number) {
+    return lastValidBlockHeight<this.finalizedHeight || lastValidBlockHeight<=(this.state.expiredThrough ?? 0);
+  }
   private windowSignatures(a:Account,window:number) {
     return Object.fromEntries(Object.entries(a.landedSignatures ?? {}).filter(([,end])=>end===window && end>=this.finalizedHeight));
   }
@@ -290,6 +295,7 @@ export class Chain {
       throw new Error("Missing signed quote inputs");
     options.finalCheck?.();
     if (this.stopping || this.state.accounts[m]?.pending!==pending) throw new Error("Submission reservation no longer active");
+    if (this.blockhashExpired(pending.lastValidBlockHeight)) throw new Error("Waiting for fresh signing blockhash");
     if ((pending.cost>0 || opens) && (!this.canSpend || this.solSlot<this.walletSlot() || Date.now()-this.solAt>this.c.staleSecs*1000))
       throw new Error("SOL balance awaiting refresh");
     if (depositPrice===undefined && options.followupPrice?.()!==undefined) throw new Error("Pool bootstrapped before deposit submission");
@@ -360,8 +366,7 @@ export class Chain {
         if (current !== original) throw new Error("Market journal changed during decision");
         if (cost>0 && cost+(options.keepCash ?? 0)>(options.fast ? options.fast.availableCash() : await this.freeCash()))
           throw new Error("Wallet cash exhausted");
-        if (b.lastValidBlockHeight<this.signingWindow(current ?? a) || b.lastValidBlockHeight<this.finalizedHeight ||
-            b.lastValidBlockHeight<=(this.state.expiredThrough ?? 0))
+        if (b.lastValidBlockHeight<this.signingWindow(current ?? a) || this.blockhashExpired(b.lastValidBlockHeight))
           throw new Error("Waiting for fresh signing blockhash");
         const reserved={...(current ?? a),pending,signingExpiry:b.lastValidBlockHeight};
         if (reserved.landedSignatures) reserved.landedSignatures=this.windowSignatures(reserved,reserved.signingExpiry);
@@ -392,7 +397,8 @@ export class Chain {
         }
         const recorded=this.save(m,current=>current?.pending?.signature===signature ?
           {...current,pending:{...current.pending,fast}} : current!);
-        await Promise.all([submission,recorded]);
+        const results=await Promise.allSettled([submission,recorded]);
+        for (const result of results) if (result.status==="rejected") throw result.reason;
         return;
       }
       let confirmed;

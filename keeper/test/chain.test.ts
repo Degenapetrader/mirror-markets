@@ -103,7 +103,7 @@ test("buy, claim, identical buy stays deduplicated across paths and restart even
   }
 });
 test("pruning during preparation leaves the journal object intact and the next reservation removes expired signatures",async t=>{
-  const {ch,buy,ixs}=await setup(t);
+  const {ch,buy,ixs,file}=await setup(t);
   ch.rpc.sendRawTransaction=async()=>"sent";
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:5},value:[{slot:5,confirmationStatus:"confirmed",confirmations:1,err:null}]});
   await ch.send(buy,ixs,{cost:1});
@@ -117,9 +117,28 @@ test("pruning during preparation leaves the journal object intact and the next r
     assert.equal(ch.account(buy.m),original);
     return {context:{slot:6},value:{blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:201}};
   };
-  ch.rpc.sendRawTransaction=async()=>{assert.deepEqual(ch.account(buy.m).landedSignatures,{});return "sent";};
+  ch.rpc.sendRawTransaction=async()=>{
+    const disk=JSON.parse(await readFile(file,"utf8"));
+    assert.deepEqual(disk.accounts[buy.m].landedSignatures,{});assert.equal(disk.finalizedHeight,101);
+    return "sent";
+  };
   await ch.send(buy,ixs,{cost:1});await ch.drain();
   assert.deepEqual(Object.values(ch.account(buy.m).landedSignatures!),[201]);
+});
+test("a confirmed signature omitted at a later finalized height cannot be charged again after restart",async t=>{
+  const {ch,buy,ixs,key,file,c}=await setup(t),hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+  const fast={hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100};
+  await ch.refreshSol();
+  let sends=0;
+  ch.rpc.sendRawTransaction=async()=>{sends++;return "sent";};
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:5},value:[{slot:5,confirmations:1,confirmationStatus:"confirmed",err:null}]});
+  await ch.send(buy,ixs,{cost:1,fast});
+  ch["finalizedHeight"]=hash.value.lastValidBlockHeight+1;
+  await ch.ready(buy.m);
+  const restored=new Chain(c,key,file);await restored.load();restored.rpc=ch.rpc;await restored.refreshSol();
+  assert.deepEqual(restored.account(buy.m).landedSignatures,{});
+  await assert.rejects(restored.send(buy,ixs,{cost:1,fast,finalCheck:()=>{}}),/fresh signing blockhash/);
+  assert.equal(sends,1);assert.equal(restored.account(buy.m).exposure,1);assert.equal(restored.reservedCash(),0);
 });
 test("signing windows advance across restart even without finalized heights and both paths reject older windows",async t=>{
   const {ch,buy,ixs,key,file,c}=await setup(t);
@@ -154,6 +173,44 @@ test("final gate releases a funded reservation on lost SOL eligibility and canno
     const a=ch.account(buy.m);a.pending={...a.pending!};
   }}),/reservation no longer active/);
   assert.equal(ch.account(buy.m).pending?.cost,2);assert.equal(sends,0);assert.equal(discarded,3);
+});
+test("expiry after reservation discards a slow or fast send before broadcast",async t=>{
+  for (const fastPath of [false,true]) for (const persisted of [false,true]) {
+    const {ch,buy,ixs}=await setup(t),hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+    const fast=fastPath ? {hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100} : undefined;
+    await ch.refreshSol();
+    let discarded=0,sends=0;ch.onDiscard=()=>{discarded++;};
+    ch.rpc.sendRawTransaction=async()=>{sends++;throw new Error("expired packet broadcast");};
+    await assert.rejects(ch.send(buy,ixs,{cost:1,fast,beforeSubmit:async()=>{
+      assert.equal(ch.reservedCash(),1);
+      const end=ch.account(buy.m).pending!.lastValidBlockHeight;
+      if (persisted) await ch["update"](s=>({...s,expiredThrough:end}));
+      else ch["finalizedHeight"]=end+1;
+    }}),/fresh signing blockhash/);
+    assert.equal(sends,0);assert.equal(discarded,1);assert.equal(ch.reservedCash(),0);
+    assert.equal(ch.account(buy.m).pending,undefined);assert.equal(ch.account(buy.m).exposure,0);
+  }
+});
+test("a rejected push send holds the market lock until its journal timing write settles",async t=>{
+  const {ch,buy,ixs}=await setup(t),hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+  await ch.refreshSol();
+  let release!:()=>void,started!:()=>void,unlocks=0;
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const writing=new Promise<void>(resolve=>{started=resolve;});
+  ch.onUnlock=()=>{unlocks++;};
+  ch.rpc.sendRawTransaction=async()=>{
+    void ch["update"](async s=>{started();await gate;return s;}); // Hold the timing write in the journal queue.
+    throw new Error("primary send rejected");
+  };
+  const send=assert.rejects(ch.send(buy,ixs,{cost:1,fast:{
+    hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100}}),/primary send rejected/);
+  await writing;await new Promise<void>(r=>setImmediate(r));
+  try {
+    assert.equal(ch.sending.has(buy.m),true);assert.equal(unlocks,0);
+    await assert.rejects(ch.ready(buy.m),/in flight/);
+  } finally {release();await send;await ch["writes"];}
+  assert.equal(ch.sending.has(buy.m),false);assert.equal(unlocks,1);
+  assert.ok(ch.account(buy.m).pending?.fast?.sentAt);assert.equal(ch.reservedCash(),1);
 });
 test("concurrent positive-cost reservations enforce wallet cash and the top-up reserve",async t=>{
   const {ch,buy,ixs}=await setup(t);

@@ -159,11 +159,22 @@ test("a malformed WebSocket batch event is logged and skipped before applying la
   const logs:string[]=[];t.mock.method(console,"log",(line:string)=>logs.push(line));
   pm.subscribe(["101","102"]);
   pm["socket"]!.emit("message",Buffer.from(JSON.stringify([book,
-    {event_type:"price_change",timestamp:time+1,price_changes:[
-      {asset_id:"101",best_bid:".49",best_ask:".51"},{best_bid:".20",best_ask:".21"}]},
+    {event_type:"price_change",timestamp:time+1,price_changes:null},
     {...book,asset_id:"102",timestamp:time+2}])),false);
   assert.equal(pm.cached("101").time,time);assert.equal(pm.cached("102").time,time+2);
   assert.deepEqual(logs.map(line=>JSON.parse(line).event),["clob_ws_event_skipped"]);
+});
+test("price_change applies identifiable rows on both sides of a malformed row",t=>{
+  const pm=new Polymarket(config({})),time=Number(book.timestamp);
+  t.mock.timers.enable({apis:["Date"],now:time});
+  const logs:string[]=[];t.mock.method(console,"log",(line:string)=>logs.push(line));
+  updateBooks(pm["cache"],book);
+  updateBooks(pm["cache"],{event_type:"price_change",timestamp:time+1,price_changes:[
+    {asset_id:"101",best_bid:"0",best_ask:".51"},{best_bid:".20",best_ask:".21"},
+    {asset_id:"102",best_bid:".49",best_ask:".51"}]});
+  assert.throws(()=>pm.cached("101"),/awaiting validation/);
+  assert.equal(pm.cached("102").mid,.5);
+  assert.deepEqual(logs.map(line=>JSON.parse(line).event),["clob_ws_row_skipped"]);
 });
 test("failed REST-only revalidation hides the quote and a racing WS frame needs a newer observation",async t=>{
   const pm=new Polymarket(config({}));pm.close();pm.subscribe(["101"]);

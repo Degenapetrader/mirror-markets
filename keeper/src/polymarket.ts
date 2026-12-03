@@ -137,13 +137,16 @@ export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: 
       if (kind!=="book" && kind!=="price_change") continue;
       const time=bookTime(e.timestamp);
       if (time>Date.now()+clockSkewMs) continue;
-      const updates:[string,Observation][]=kind==="book" ? [[str(e.asset_id),bookObservation(e)]] :
-        list(e.price_changes).map(item=>{
-          const row=object(item);
-          return [str(row.asset_id),observation(time,level(row.best_bid),level(row.best_ask))];
-        });
-      for (const [token,o] of updates)
+      function apply(token:string,o:Observation) {
         if (!subscribed || subscribed.has(token)) cache.set(token,record(cache.get(token),"ws",o));
+      }
+      if (kind==="book") apply(str(e.asset_id),bookObservation(e));
+      else for (const item of list(e.price_changes)) {
+        try {
+          const row=object(item);
+          apply(str(row.asset_id),observation(time,level(row.best_bid),level(row.best_ask)));
+        } catch { log("clob_ws_row_skipped",{reason:"Malformed price_change row"}); }
+      }
     } catch { log("clob_ws_event_skipped",{reason:"Malformed market event"}); }
   }
 }

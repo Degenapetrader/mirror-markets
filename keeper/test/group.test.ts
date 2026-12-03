@@ -36,19 +36,27 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   const siblingTime=Date.now()-30000;
   pm.price = async token => {
     const mid = rawScale*(token === gamma[0].token ? .7 : .3)+shift+(movedSibling && token===gamma[1].token ? .001:0);
-    return {mid,bid:mid-.01,ask:mid+.01,time:Date.now()-1_037_000,observedAt:ageSibling && token===gamma[1].token?siblingTime:Date.now()};
+    const book={mid,bid:mid-.01,ask:mid+.01,time:siblingTime-1_037_000,observedAt:ageSibling && token===gamma[1].token?siblingTime:Date.now()};
+    pm["cache"].set(token,book);return book;
   };
   let group: GroupMarketAccount | null = null;
   const markets = new Map<string,MarketAccount>(), deposits = new Map<string,number>();
   const accounts = new Map<string,{exposure:number;alignedSpend:number;deposit_infeasible?:{price:number;outside:boolean}}>();
   const calls: Action[] = [];
+  let poolSlot=50;
   client.fetchMarket = async k=>markets.get(k.toBase58()) ?? null;
+  ch.market=async(k,context=ch.poolContext(k.toBase58()))=>{
+    const pool=await client.fetchMarket(k);
+    context.slot=poolSlot;ch.observePool(k.toBase58(),pool,poolSlot);return pool;
+  };
   client.fetchGroup = async()=>group;
   client.fetchLpPosition = async k => {
     const value = deposits.get(k.toBase58());
     return value ? {collateralDeposited:bn(value),shares:bn(0)} as LpPositionAccount : null;
   };
-  ch.fundingSnapshot=async(keys,destination)=>({markets:keys.map(k=>markets.get(k.toBase58())!),lp:await ch.lp(destination)});
+  ch.fundingSnapshot=async(keys,destination)=>({markets:keys.map(k=>{
+    const pool=markets.get(k.toBase58())!;ch.observePool(k.toBase58(),pool,poolSlot);return pool;
+  }),lp:await ch.lp(destination)});
   ch.account = m => accounts.get(m)!;
   ch.balances = async()=>({yes:0,no:0,usdc:200e6});
   const setPrice = (m:MarketAccount, p:number) => {
@@ -62,7 +70,8 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     m.reserveNo = fixed(l*(z*capitalPhi(z)+phi(z))); m.reserveYes = fixed(l*(z*capitalPhi(z)+phi(z)-z));
     m.lZero = fixed(l/Math.sqrt(end-m.lastAccrualTs.toNumber()));
   };
-  let interruptHeader=true, interruptSeed=true, changedBook=false, changedPool=false, resizedPool=false;
+  let interruptHeader=true, interruptSeed=true, changedBook=false, changedPool=false, resizedPool=false,lateSibling=false;
+  let validatingSigned=false,lateUpdates=0,lateFundingSlot=false;
   ch.send = async (memo,ixs,opts={})=>{
     if (memo.k==="status") throw new Error("unexpected action in SDK fixture");
     if (changedBook && opts.prepareDepositMemo) shift=.003;
@@ -78,9 +87,13 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
         memo=swap.memo; ixs=swap.ixs; opts={...opts,...swap};
       }
       if (opts.prepareDepositMemo) memo=await opts.prepareDepositMemo();
-      await opts.beforeSubmit?.();
+      validatingSigned=true;await opts.beforeSubmit?.();validatingSigned=false;
+      if (lateFundingSlot && memo.why.startsWith("fund aligned group leg")) {
+        const sibling=r.entries.find(e=>e.m!==memo.m)!;ch.observePool(sibling.m,null,++poolSlot);
+      }
+      opts.finalCheck?.();
     } finally {
-      shift=0; if (changedPool && previous && accountBefore) Object.assign(accountBefore,previous);
+      validatingSigned=false;shift=0; if (changedPool && previous && accountBefore) Object.assign(accountBefore,previous);
     }
     if (memo.why==="open group at equal odds" && interruptHeader) throw new Error("429 before header");
     if (memo.why==="seed and attach group leg" && memo.m===r.entries[1].m && interruptSeed)
@@ -170,7 +183,9 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   for(const [i,e] of r.entries.entries()) setPrice(markets.get(e.m)!,[.7,.3][i]);
   changedBook=true; await track(ch,pm,r); assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
   changedBook=false; changedPool=true; await track(ch,pm,r); assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
-  changedPool=false; await track(ch,pm,r);
+  changedPool=false;lateFundingSlot=true;await track(ch,pm,r);
+  assert.deepEqual([...deposits.values()],[c.openSeed,c.openSeed]);
+  lateFundingSlot=false;await track(ch,pm,r);
   assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]);
   assert.deepEqual([...deposits.values()],[c.seed+c.openSeed,c.seed+c.openSeed]);
   assert.ok(r.entries.every(e=>ch.account(e.m).alignedSpend<=c.alignMax && ch.account(e.m).exposure<=c.maxExposure));
@@ -192,6 +207,19 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
   setPrice(markets.get(r.entries[0].m)!,.6);
+  // The sibling already returned its REST result when a newer WS timestamp arrives at the same midpoint.
+  const usable=pm.usable.bind(pm);
+  pm.usable=async token=>{
+    const book=await usable(token);
+    if (lateSibling && validatingSigned && token===gamma[1].token) {
+      lateUpdates++;
+      const token0=gamma[0].token,old=pm.cached(token0);
+      pm["cache"].set(token0,{...old,time:old.time+1});
+    }
+    return book;
+  };
+  lateSibling=true;await track(ch,pm,r);lateSibling=false;pm.usable=usable;
+  assert.ok(lateUpdates>0);assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
   const balancesBefore=ch.balances; let callsToBalance=0;
   ch.balances=async k=>{
     if(k.toBase58()===r.entries[0].m && ++callsToBalance===2) movedSibling=true;

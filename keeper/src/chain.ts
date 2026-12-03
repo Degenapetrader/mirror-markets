@@ -8,6 +8,7 @@ import { createMemoInstruction } from "@solana/spl-memo";
 import { devnet, root, type Config } from "./config.ts";
 import { atomicJson, readJson } from "./registry.ts";
 import { encodeMemo, type Action, type Entry, type Mapping, type StatusMemo, type Status } from "./memo.ts";
+import type { Polymarket, Price } from "./polymarket.ts";
 
 const require = createRequire(import.meta.url);
 // SDK 0.2.0's ESM build imports BN as a named export of the CommonJS Anchor package.
@@ -53,14 +54,16 @@ async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
 }
 type FastTiming = {triggerSlot:number;receivedAt:number;decidedAt:number;sentAt?:number};
 type Blockhash = Awaited<ReturnType<Connection["getLatestBlockhashAndContext"]>>;
+type PoolContext = {slot:number;generation:number};
 type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number; fast?:FastTiming;
   expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
 interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status;
   landedSignature?:string; // Older journals have no expiry for this signature.
-  landedSignatures?:Record<string,number>;
+  landedSignatures?:Record<string,number>; signingExpiry?:number;
   deposit_infeasible?:{price:number;outside:boolean} }
 type Journal = { wallet: string; program: string; accounts: Record<string,Account>; faucet?:{lastClaim:number;nextClaim:number} };
 interface SendOptions {
+  finalCheck?:()=>undefined; // A Promise cannot satisfy the broadcast gate.
   keepCash?:number;
   createsMarket?:boolean; mapping?: Mapping; cost?: number; align?: number; validUntil?: number; beforeSubmit?: ()=>Promise<void>; expectedDeposit?:number;
   followupPrice?:()=>number|undefined;
@@ -95,7 +98,12 @@ export class Chain {
   onFinished?:(m:string,slot:number,landed:boolean)=>void;
   onBalances?:(m:string,b:{yes:number;no:number;usdc:number},minSlot:number)=>void;
   onMarket?:(m:string,pool:MarketAccount,slot:number)=>void;
-  readonly marketSlots=new WeakMap<MarketAccount,number>();
+  onDiscard?:(m:string)=>void;
+  onCashReleased?:()=>void;
+  awaitingSubscription?:(m:string)=>boolean;
+  private poolHeads=new Map<string,PoolContext>();
+  private contexts=new WeakMap<MarketAccount,PoolContext>();
+  private finalizedHeight=0;
   private key: Keypair;
   private file: string;
   private state: Journal;
@@ -187,16 +195,18 @@ export class Chain {
   private async finish(m: string, p: Pending, success: boolean, slot?: number,expired=false,height?:number) {
     let settled:Pending|undefined;
     const landed=!expired && slot!==undefined;
+    if (height!==undefined) this.finalizedHeight=Math.max(this.finalizedHeight,height);
     const prune=landed && !!this.state.accounts[m]?.landedSignatures;
     await this.save(m,a=>{
       if (!a) throw new Error("Missing pending account");
-      if (a.pending?.signature !== p.signature) return a;
+      if (a.pending !== p) return a;
       const {pending,...rest} = a;
       settled=pending;
-      const signatures=Object.fromEntries(Object.entries(a.landedSignatures ?? {}).filter(([,end])=>height===undefined || end>=height));
-      if (landed && (height===undefined || p.lastValidBlockHeight>=height)) signatures[p.signature]=p.lastValidBlockHeight;
+      const signingExpiry=Math.max(this.signingWindow(a),p.lastValidBlockHeight);
+      const signatures=this.windowSignatures(a,signingExpiry);
+      if (landed && p.lastValidBlockHeight===signingExpiry && signingExpiry>=this.finalizedHeight) signatures[p.signature]=signingExpiry;
       return {...rest,exposure: Math.max(0,a.exposure + (success ? p.cost : 0)),
-        alignedSpend:a.alignedSpend + (success ? p.align : 0),
+        alignedSpend:a.alignedSpend + (success ? p.align : 0),signingExpiry,
         ...(landed || a.landedSignatures ? {landedSignatures:signatures} : {}),
         ...(success && p.status ? {status:p.status} : {}),
         ...(slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
@@ -206,12 +216,17 @@ export class Chain {
         landingSlot:expired ? null : slot,slotsToLand:expired ? null : slot-settled.fast.triggerSlot,
         outcome:expired ? "expired_or_unobserved" : success ? "confirmed" : "failed"});
       this.onFinished?.(m,slot,!expired);
-      if (prune) void this.watch(this.rpc.getBlockHeight("finalized").then(async finalized=>{
-        if (Object.values(this.account(m).landedSignatures ?? {}).some(end=>end<finalized))
-          await this.save(m,current=>({...current!,landedSignatures:Object.fromEntries(
-            Object.entries(current!.landedSignatures ?? {}).filter(([,end])=>end>=finalized))}));
+      if (prune) void this.watch(this.rpc.getBlockHeight("finalized").then(finalized=>{
+        this.finalizedHeight=Math.max(this.finalizedHeight,finalized);
       }).catch(error=>log("signature_prune_deferred",{m,reason:message(error)})));
     }
+    if (settled && !success && settled.cost>0) this.onCashReleased?.();
+  }
+  private signingWindow(a:Account) {
+    return a.signingExpiry ?? Math.max(0,...Object.values(a.landedSignatures ?? {}));
+  }
+  private windowSignatures(a:Account,window:number) {
+    return Object.fromEntries(Object.entries(a.landedSignatures ?? {}).filter(([,end])=>end===window && end>=this.finalizedHeight));
   }
   // Reconcile before reading positions or making a new decision, including after a crash.
   async ready(m: string, recoverExposure=false) {
@@ -261,6 +276,16 @@ export class Chain {
     try { return await this.watch(this.submit(memo,ixs,options)); }
     finally { this.sending.delete(memo.m); this.onUnlock?.(memo.m); }
   }
+  private checkSubmission(m:string,pending:Pending,options:SendOptions,opens:boolean,depositPrice?:number,validUntil?:number) {
+    if ((pending.kind==="trade" || (pending.cost>0 && (pending.kind==="deposit" || opens))) && !options.finalCheck)
+      throw new Error("Missing signed quote inputs");
+    options.finalCheck?.();
+    if (this.stopping || this.state.accounts[m]?.pending!==pending) throw new Error("Submission reservation no longer active");
+    if ((pending.cost>0 || opens) && (!this.canSpend || this.solSlot<this.walletSlot() || Date.now()-this.solAt>this.c.staleSecs*1000))
+      throw new Error("SOL balance awaiting refresh");
+    if (depositPrice===undefined && options.followupPrice?.()!==undefined) throw new Error("Pool bootstrapped before deposit submission");
+    if (validUntil!==undefined && Date.now()>=validUntil) throw new Error("Trade decision expired before submission");
+  }
   private async submit(memo:Action|StatusMemo,ixs:TransactionInstruction[],options:SendOptions) {
     const m = memo.m;
     if (memo.k==="status" && memo.status==="opening") await this.recoverExposure(m);
@@ -292,7 +317,7 @@ export class Chain {
           (memo.k === "trade" && cost > this.c.maxTrade)) throw new Error("Market capital cap");
       const tx = buildTransaction(this.signer, ixs, options.mapping ? [options.mapping,memo] : [memo]);
       log(this.c.dry ? "dry_run" : "decision", {memo, mapping:options.mapping, cost, align});
-      if (!latest) { await options.beforeSubmit?.(); return; }
+      if (!latest) { await options.beforeSubmit?.();options.finalCheck?.();return; }
       const b = latest.value;
       if (b.blockhash === previous) throw new Error("Fresh retry blockhash unavailable");
       previous = b.blockhash;
@@ -326,26 +351,29 @@ export class Chain {
         if (current !== original) throw new Error("Market journal changed during decision");
         if (cost>0 && cost+(options.keepCash ?? 0)>(options.fast ? options.fast.availableCash() : await this.freeCash()))
           throw new Error("Wallet cash exhausted");
-        const reserved={...(current ?? a),pending};
+        if (b.lastValidBlockHeight<this.signingWindow(current ?? a) || b.lastValidBlockHeight<this.finalizedHeight)
+          throw new Error("Waiting for fresh signing blockhash");
+        const reserved={...(current ?? a),pending,signingExpiry:b.lastValidBlockHeight};
+        if (reserved.landedSignatures) reserved.landedSignatures=this.windowSignatures(reserved,reserved.signingExpiry);
         if (depositPrice!==undefined) delete reserved.deposit_infeasible;
         return reserved;
       });
+      const fast=options.fast && {...options.fast.timing,sentAt:0};
+      const sendOptions=fast ? {skipPreflight:true,maxRetries:2} : {maxRetries:0,preflightCommitment:"confirmed" as const};
       try {
         await options.beforeSubmit?.();
-        if (depositPrice===undefined && options.followupPrice?.()!==undefined) throw new Error("Pool bootstrapped before deposit submission");
-        if (validUntil !== undefined && Date.now() >= validUntil)
-          throw new Error("Trade decision expired before submission");
+        this.checkSubmission(m,pending,options,opens,depositPrice,validUntil);
       } catch (e) {
         await this.finish(m,pending,false); // The signed bytes have never been submitted.
+        this.onDiscard?.(m);
         if (!attempt && !options.fast && options.prepareSwap && message(e)==="Contributing book changed before submission") {
           original=this.state.accounts[m];previous="";continue;
         }
         throw e;
       }
-      if (options.fast) {
-        const fast={...options.fast.timing,sentAt:Date.now()};
-        const sendOptions={skipPreflight:true,maxRetries:2};
-        const submission=this.rpc.sendRawTransaction(bytes,sendOptions);
+      if (fast) fast.sentAt=Date.now();
+      const submission=this.rpc.sendRawTransaction(bytes,sendOptions);
+      if (fast) {
         for (const sender of this.extraSenders) {
           void this.watch(sender.sendRawTransaction(bytes,sendOptions).catch(error=>{
             log("extra_send_error",{m,signature,host:new URL(sender.rpcEndpoint).host,
@@ -359,7 +387,7 @@ export class Chain {
       }
       let confirmed;
       try {
-        await this.rpc.sendRawTransaction(bytes, {maxRetries:0, preflightCommitment:"confirmed"});
+        await submission;
         let delay = 500, timer: NodeJS.Timeout | undefined;
         const deadline = Date.now()+60_000;
         const timeout = new Promise<null>(resolve=>{timer=setTimeout(()=>resolve(null),60_000);});
@@ -414,27 +442,63 @@ export class Chain {
     return minContextSlot ? this.pinned<LpPositionAccount>("lpPosition",this.client.lpPosition(market,this.signer),minContextSlot)
       : this.client.fetchLpPosition(market,this.signer);
   }
-  async market(key: PublicKey) {
-    const slot=this.confirmationSlot(key.toBase58());
-    const reply=this.onMarket ? await this.rpc.getAccountInfoAndContext(key,{commitment:"confirmed",minContextSlot:slot}) : undefined;
-    const a = reply ? this.decode<MarketAccount>("market",reply.value) :
-      slot ? await this.pinned<MarketAccount>("market",key,slot) : await this.client.fetchMarket(key);
+  poolContext(m:string) { return {...(this.poolHeads.get(m) ?? {slot:-1,generation:0})}; }
+  resetPool(m:string) {
+    const head=this.poolContext(m);
+    this.poolHeads.set(m,{...head,generation:head.generation+1});
+  }
+  observePool(m:string,pool:MarketAccount|null,slot:number,generation=this.poolContext(m).generation) {
+    const head=this.poolContext(m);
+    this.poolHeads.set(m,{...head,slot:Math.max(head.slot,slot)});
+    if (pool) this.contexts.set(pool,{slot,generation});
+    return generation===head.generation;
+  }
+  quoteCheck(pm:Polymarket,entries:Entry[],books:Price[]|null,pools:(MarketAccount|PoolContext)[]) {
+    const contexts=pools.map(p=>"generation" in p ? p : this.contexts.get(p));
+    return ():undefined=>{
+      for (const [i,e] of entries.entries()) {
+        if (books) {
+          const current=pm.cached(e.pm.token),quote=books[i];
+          if (!quote || current.time!==quote.time || current.mid!==quote.mid || current.bid!==quote.bid || current.ask!==quote.ask)
+            throw new Error("Contributing book changed before submission");
+        }
+        const context=contexts[i],head=this.poolContext(e.m);
+        if (!context || context.generation!==head.generation || context.slot<Math.max(head.slot,this.confirmationSlot(e.m)) ||
+            (entries.length>1 && this.awaitingSubscription?.(e.m)))
+          throw new Error("Contributing pool awaits current snapshot");
+      }
+    };
+  }
+  async market(key: PublicKey,context=this.poolContext(key.toBase58())) {
+    const m=key.toBase58();
+    const reply=await this.rpc.getAccountInfoAndContext(key,{commitment:"confirmed",minContextSlot:this.confirmationSlot(m)});
+    context.slot=reply.context.slot;
+    const current=this.observePool(m,null,context.slot,context.generation);
+    const a=this.decode<MarketAccount>("market",reply.value);
     if (a && (!a.authority.equals(this.signer) || !a.collateralMint.equals(this.client.collateralMint)))
       throw new Error("Market authority or collateral mismatch");
-    if (a && reply) {
-      this.marketSlots.set(a,reply.context.slot);
-      this.onMarket?.(key.toBase58(),a,reply.context.slot);
+    if (a) {
+      this.contexts.set(a,context);
+      if (current) this.onMarket?.(m,a,context.slot);
     }
     return a;
   }
   async fundingSnapshot(keys:PublicKey[],destination:PublicKey) {
     const lpKey=this.client.lpPosition(destination,this.signer);
-    const infos=await this.rpc.getMultipleAccountsInfo([...keys,lpKey],{commitment:"confirmed",
+    const contexts=keys.map(k=>this.poolContext(k.toBase58()));
+    const reply=await this.rpc.getMultipleAccountsInfoAndContext([...keys,lpKey],{commitment:"confirmed",
       minContextSlot:this.confirmationSlot(...keys.map(k=>k.toBase58()))});
-    const markets=keys.map((_,i)=>{
+    const infos=reply.value;
+    const current=keys.map((key,i)=>{
+      contexts[i].slot=reply.context.slot;
+      return this.observePool(key.toBase58(),null,reply.context.slot,contexts[i].generation);
+    });
+    const markets=keys.map((key,i)=>{
       const m=this.decode<MarketAccount>("market",infos[i]);
       if (!m || !m.authority.equals(this.signer) || !m.collateralMint.equals(this.client.collateralMint))
         throw new Error("Missing or mismatched funding market");
+      this.contexts.set(m,contexts[i]);
+      if (current[i]) this.onMarket?.(key.toBase58(),m,reply.context.slot);
       return m;
     });
     return {markets,lp:this.decode<LpPositionAccount>("lpPosition",infos[keys.length])};

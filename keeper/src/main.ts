@@ -75,7 +75,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
   async function revalidate(entries:Entry[],quoted:Price[]) {
     const current=await Promise.all(entries.map(e=>pm.usable(e.pm.token)));
     if (current.some((p,i)=>p.bid!==quoted[i].bid || p.ask!==quoted[i].ask || p.mid!==quoted[i].mid ||
-      p.time<quoted[i].time || quality(quoted[i],c) || quality(p,c))) throw new Error("Contributing book changed before submission");
+      p.time!==quoted[i].time || quality(quoted[i],c) || quality(p,c))) throw new Error("Contributing book changed before submission");
   }
   async function sized(e:Entry,m:MarketAccount,ref:number,aligning:boolean,correction=false,total?:number) {
     const key = new PublicKey(e.m), budget = ch.account(e.m);
@@ -93,11 +93,12 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     return sizeTrade(m,ref,inv,limits,now(),aligning ? Math.max(0,room) : undefined);
   }
   async function trade(e: Entry, m: MarketAccount, price: Price, aligning: boolean, sum?: number,
-      groupRef?:()=>Promise<{price:Price;rawRef:number;rawSum:number;oldest:number;recheck:()=>Promise<void>;checkSlots:()=>void;sum:number;market:MarketAccount}>,correction=false) {
+      groupRef?:()=>Promise<{price:Price;rawRef:number;rawSum:number;oldest:number;recheck:()=>Promise<void>;finalCheck:()=>undefined;sum:number;market:MarketAccount}>,correction=false) {
     const key=new PublicKey(e.m);
     const preview=await sized(e,m,price.mid,aligning,correction,sum);
     if (!preview.trade) { log("skip",{m:e.m,reason:preview.reason,ref:price.mid,pool:marketState(m).price}); return false; }
     let beforeSubmit:()=>Promise<void>;
+    let finalCheck:()=>undefined;
     const prepareSwap=async()=>{
       const group=await groupRef?.();
       const latest=group?.price ?? await pm.usable(e.pm.token);
@@ -115,11 +116,8 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       if (group) why+=", raw ref sum "+group.rawSum.toFixed(4)+", normalized sum 1.0000, normalized target "+latest.mid.toFixed(4);
       const ix=await client.ix.swap({signer,market:key,creatorAuthority:signer,direction:t.direction,
         amountIn:t.amountIn,minOutput:t.minOutput});
-      const slot=ch.marketSlots.get(current);
-      beforeSubmit=async()=>{
-        if (group) await group.recheck(); else await revalidate([e],[latest]);
-        group?.checkSlots();fast?.checkHttpSlot(e.m,slot);
-      };
+      finalCheck=group?.finalCheck ?? ch.quoteCheck(pm,[e],[latest],[current]);
+      beforeSubmit=group?.recheck ?? (()=>revalidate([e],[latest]));
       await beforeSubmit();
       log("swap_quote",{m:e.m,direction:t.direction,amountIn:t.amountIn,minOutput:t.minOutput});
       return {memo:action("trade",e.m,why,group?.rawRef ?? latest.mid,t.pool,t.quote.priceAfter),ixs:[...ch.atas(key,true),ix],
@@ -127,7 +125,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
         validUntil:Math.min(current.endTs.toNumber()*1000,(group?.oldest ?? latest.observedAt)+c.staleSecs*1000)};
     };
     await ch.send(action("trade",e.m,preview.reason,price.mid,preview.trade.pool,preview.trade.quote.priceAfter),[],{prepareSwap,
-      beforeSubmit:()=>beforeSubmit()});
+      beforeSubmit:()=>beforeSubmit(),finalCheck:()=>finalCheck()});
     return true;
   }
   async function manual(entries: Entry[], why: string) {
@@ -249,18 +247,14 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     }
     type Refs=Awaited<ReturnType<typeof references>>;
     const forLeg=(i:number,verify?: (latest:Refs)=>Promise<void>)=>async()=>{
-      const latest=await references(),slots=legs.map(leg=>ch.confirmationSlot(leg.m));
+      const latest=await references();
       await refreshPools();
       const total=sum();
       if (total===undefined) throw new Error("Group pool awaiting refresh");
-      const checkSlots=()=>{
-        if (legs.some((leg,j)=>slots[j]<ch.confirmationSlot(leg.m))) throw new Error("Group pool awaiting refresh");
-        for (const [j,leg] of legs.entries()) if (j!==i)
-          fast?.checkSiblingPrice(leg.m,markets[j]!,ch.marketSlots.get(markets[j]!) ?? slots[j]);
-      };
-      await verify?.(latest);checkSlots();
+      const finalCheck=ch.quoteCheck(pm,legs,latest.raw,markets.map(m=>m!));
+      await verify?.(latest);
       return {price:latest.targets[i],rawRef:latest.raw[i].mid,rawSum:latest.rawSum,oldest:Math.min(...latest.raw.map(p=>p.observedAt)),
-        recheck:()=>revalidate(legs,latest.raw),checkSlots,sum:total,market:markets[i]!};
+        recheck:()=>revalidate(legs,latest.raw),finalCheck,sum:total,market:markets[i]!};
     };
     let initial:Refs|undefined;
     await guard(g,async()=>{initial=await references();});
@@ -328,16 +322,17 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       const deposited = lp.collateralDeposited.toNumber();
       if (deposited !== c.openSeed+c.seed) {
         if (deposited !== c.openSeed) throw new Error("Unexpected group LP deposit total");
-        let p = marketState(markets[i]!).price;
+        let p = marketState(markets[i]!).price,finalCheck:()=>undefined;
         if (await ch.depositBlocked(e.m,p)) {funded++;return;}
         await ch.send(action("deposit",e.m,"fund aligned group leg",refs.raw[i].mid,p,p),
-          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,expectedDeposit:deposited+c.seed,followupPrice:()=>p,prepareDepositMemo:async()=>{
+          [await client.ix.depositLiquidity({signer,market,amount:c.seed})],{cost:c.seed,expectedDeposit:deposited+c.seed,followupPrice:()=>p,finalCheck:()=>finalCheck(),prepareDepositMemo:async()=>{
             const snapshot=await ch.fundingSnapshot(legs.map(e=>new PublicKey(e.m)),market);
             markets.splice(0,markets.length,...snapshot.markets);
             const latest=await references(refs.raw);
             if (!fundingGate(latest.targets) || snapshot.lp?.collateralDeposited.toNumber()!==deposited)
               throw new Error("Group moved outside funding gate");
             p=marketState(snapshot.markets[i]).price;
+            finalCheck=ch.quoteCheck(pm,legs,latest.raw,snapshot.markets);
             const why="fund aligned group leg, raw ref sum "+latest.rawSum.toFixed(4)+", normalized sum 1.0000, normalized target "+latest.targets[i].mid.toFixed(4);
             return action("deposit",e.m,why,latest.raw[i].mid,p,p);
           }});

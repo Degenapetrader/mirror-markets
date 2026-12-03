@@ -13,6 +13,9 @@ async function setup(t: import("node:test").TestContext,dry = false) {
   t.after(async()=>{ await rm(dir,{recursive:true,force:true}); });
   const key = Keypair.generate(), file = join(dir,"state.json"), c = config({DRY_RUN:String(dry)});
   const ch = new Chain(c,key,file), m = ch.client.marketPda(1);
+  const send=ch.send.bind(ch);
+  // These transport fixtures sign fixed inputs. Integration fixtures supply live quote checks.
+  ch.send=(memo,ixs,opts)=>send(memo,ixs,{finalCheck:()=>{},...opts});
   if (!dry) {
     await writeFile(file,JSON.stringify({wallet:key.publicKey.toBase58(),program:c.program,
       accounts:{[m.toBase58()]:{exposure:0,alignedSpend:0}}}));
@@ -56,6 +59,7 @@ test("push copies use identical signed bytes, drop wrong-genesis endpoints and i
   let primary:Buffer|undefined;
   ch.rpc.sendRawTransaction=async bytes=>{primary=Buffer.from(bytes);await primaryGate;return ch.account(buy.m).pending!.signature;};
   const hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+  await ch.refreshSol();
   const send=ch.send(buy,ixs,{cost:100,fast:{hash,timing:{triggerSlot:1,receivedAt:Date.now(),decidedAt:Date.now()},availableCash:()=>100}});
   await copyStarted;
   assert.deepEqual(extras,[valid]);assert.deepEqual(copies[0],primary);assert.ok(Transaction.from(copies[0]).verifySignatures());
@@ -79,6 +83,7 @@ test("buy, claim, identical buy stays deduplicated across paths and restart even
     ch.rpc.sendRawTransaction=async()=>{sends++;return "signature";};
     ch.rpc.getSignatureStatuses=async()=>({context:{slot:40},value:[{slot:40,confirmationStatus:"confirmed",confirmations:1,err:null}]});
     const fast={hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100};
+    await ch.refreshSol();
     await ch.send(buy,ixs,{cost:100,fast:firstFast?fast:undefined});await ch.ready(buy.m);
     const first=Object.keys(ch.account(buy.m).landedSignatures!)[0];
     let failHeight!:(error:Error)=>void;
@@ -95,6 +100,59 @@ test("buy, claim, identical buy stays deduplicated across paths and restart even
     await ch.send(buy,ixs,{cost:100});await ch.drain();assert.equal(ch.account(buy.m).landedSignatures![first],undefined);
     assert.equal(Object.keys(ch.account(buy.m).landedSignatures!).length,1);
   }
+});
+test("pruning during preparation leaves the journal object intact and the next reservation removes expired signatures",async t=>{
+  const {ch,buy,ixs}=await setup(t);
+  ch.rpc.sendRawTransaction=async()=>"sent";
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:5},value:[{slot:5,confirmationStatus:"confirmed",confirmations:1,err:null}]});
+  await ch.send(buy,ixs,{cost:1});
+  let height!:(n:number)=>void;
+  ch.rpc.getBlockHeight=()=>new Promise(resolve=>{height=resolve;});
+  await ch.send({...buy,k:"claim"},[]);
+  const original=ch.account(buy.m);
+  ch.rpc.getBlockHeight=async()=>101;
+  ch.rpc.getLatestBlockhashAndContext=async()=>{
+    height(101);await new Promise<void>(r=>setImmediate(r));
+    assert.equal(ch.account(buy.m),original);
+    return {context:{slot:6},value:{blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:201}};
+  };
+  ch.rpc.sendRawTransaction=async()=>{assert.deepEqual(ch.account(buy.m).landedSignatures,{});return "sent";};
+  await ch.send(buy,ixs,{cost:1});await ch.drain();
+  assert.deepEqual(Object.values(ch.account(buy.m).landedSignatures!),[201]);
+});
+test("signing windows advance across restart even without finalized heights and both paths reject older windows",async t=>{
+  const {ch,buy,ixs,key,file,c}=await setup(t);
+  let expiry=100,sends=0;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:5},value:{blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:expiry}});
+  ch.rpc.getBlockHeight=async()=>{throw new Error("height unavailable");};
+  ch.rpc.sendRawTransaction=async()=>{sends++;return "sent";};
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:5},value:[{slot:5,confirmationStatus:"confirmed",confirmations:1,err:null}]});
+  for (;expiry<=103;expiry++) {
+    await ch.send(buy,ixs,{cost:1});
+    assert.deepEqual(Object.values(ch.account(buy.m).landedSignatures!),[expiry]);
+  }
+  await ch.drain();
+  const resumed=new Chain(c,key,file);await resumed.load();resumed.rpc=ch.rpc;resumed.freeCash=ch.freeCash;
+  expiry=102;const hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+  for (const fast of [undefined,{hash,timing:{triggerSlot:5,receivedAt:1,decidedAt:1},availableCash:()=>10}])
+    await assert.rejects(resumed.send(buy,ixs,{cost:1,fast}),/fresh signing blockhash/);
+  assert.equal(sends,4);assert.equal(resumed.account(buy.m).signingExpiry,103);assert.equal(resumed.reservedCash(),0);
+});
+test("final gate releases a funded reservation on lost SOL eligibility and cannot release a replacement reservation",async t=>{
+  const {ch,buy,ixs}=await setup(t);
+  let discarded=0,sends=0;
+  ch.onDiscard=()=>{discarded++;};ch.rpc.sendRawTransaction=async()=>{sends++;return "sent";};
+  await assert.rejects(ch.send(buy,ixs,{cost:1,beforeSubmit:async()=>{
+    assert.equal(ch.reservedCash(),1);queueMicrotask(()=>{ch.canSpend=false;});
+  }}),/SOL balance/);
+  assert.equal(ch.account(buy.m).pending,undefined);
+  await ch.refreshSol();
+  await assert.rejects(ch.send(buy,ixs,{cost:2,finalCheck:undefined}),/Missing signed quote inputs/);
+  assert.equal(ch.reservedCash(),0);
+  await assert.rejects(ch.send(buy,ixs,{cost:2,beforeSubmit:async()=>{
+    const a=ch.account(buy.m);a.pending={...a.pending!};
+  }}),/reservation no longer active/);
+  assert.equal(ch.account(buy.m).pending?.cost,2);assert.equal(sends,0);assert.equal(discarded,3);
 });
 test("concurrent positive-cost reservations enforce wallet cash and the top-up reserve",async t=>{
   const {ch,buy,ixs}=await setup(t);
@@ -172,7 +230,7 @@ test("ambiguous send reserves the spend across restart until confirmed, without 
   restored.rpc.getSignatureStatuses = async()=>({context:{slot:2},value:[{slot:2,confirmations:1,
     confirmationStatus:"confirmed",err:null}]});
   await restored.ready(m.toBase58()); await restored.ready(m.toBase58());
-  assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2,landedSignatures:{[ch.account(m.toBase58()).pending!.signature]:100}}); assert.equal(sends,1);
+  assert.deepEqual(restored.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:2,signingExpiry:100,landedSignatures:{[ch.account(m.toBase58()).pending!.signature]:100}}); assert.equal(sends,1);
 });
 test("swap signing and its persisted reservation use the final prepared amount and output floor",async t=>{
   const {ch,key,c,file,m,buy,ixs}=await setup(t);
@@ -244,7 +302,7 @@ test("a definite simulation failure gets at most one newly signed retry",async t
   };
   await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/Simulation failed/);
   assert.equal(hashes.length,2); assert.notEqual(hashes[0],hashes[1]);
-  assert.deepEqual(ch.account(m.toBase58()),{exposure:0,alignedSpend:0});
+  assert.deepEqual(ch.account(m.toBase58()),{exposure:0,alignedSpend:0,signingExpiry:100});
 });
 test("only RPC -32002 or simulation logs authorize a fresh signature",async t=>{
   const {ch,m,buy,ixs}=await setup(t);
@@ -292,7 +350,7 @@ test("expired ambiguous buys retain their budget when transaction history was pr
   await assert.rejects(ch.ready(m.toBase58()),/pending/); assert.ok(ch.account(m.toBase58()).pending);
   ch.rpc.getSignatureStatuses = async()=>({context:{slot:120},value:[null]});
   await ch.ready(m.toBase58());
-  assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:120});
+  assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:120,signingExpiry:100});
 });
 test("confirmation backs off on 429, credits once and pins balance reads to confirmation",async t=>{
   const {ch,m,buy,ixs}=await setup(t); let polls=0;
@@ -314,6 +372,7 @@ test("confirmation backs off on 429, credits once and pins balance reads to conf
   assert.equal(observed,55);
   const pinned:string[]=[];
   ch.rpc.getAccountInfo=async(key,opts)=>{assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:50}); pinned.push(key.toBase58());return null;};
+  ch.rpc.getAccountInfoAndContext=async(key,opts)=>({context:{slot:50},value:await ch.rpc.getAccountInfo(key,opts)});
   const g=ch.client.groupPda(1);
   await ch.market(m); await ch.lp(m); await ch.group(g,ch.confirmationSlot(g.toBase58(),m.toBase58()));
   assert.deepEqual(pinned,[m.toBase58(),ch.client.lpPosition(m,ch.signer).toBase58(),g.toBase58()]);
@@ -359,7 +418,7 @@ test("a failed submission-time book check sends nothing and releases the reserva
   let submissions=0;
   ch.rpc.sendRawTransaction=async()=>{submissions++;throw new Error("unexpected send");};
   await assert.rejects(ch.send(buy,ixs,{cost:100,beforeSubmit:async()=>{throw new Error("book too wide");}}),/book too wide/);
-  assert.equal(submissions,0); assert.deepEqual(ch.account(buy.m),{exposure:0,alignedSpend:0});
+  assert.equal(submissions,0); assert.deepEqual(ch.account(buy.m),{exposure:0,alignedSpend:0,signingExpiry:100});
 });
 test("opening status reconstructs keeper deposits before it can create accounting or permit new spend",async t=>{
   const {ch,buy,c}=await setup(t), key=ch.client.marketPda(2), m=key.toBase58();
@@ -403,10 +462,10 @@ test("funding reads every group market and the destination LP in one pinned RPC 
   const {ch,m}=await setup(t), legs=[m,ch.client.marketPda(2)], dest=legs[1];
   ch.confirmationSlot=(...markets)=>{assert.deepEqual(markets,legs.map(k=>k.toBase58()));return 72;};
   let requests=0;
-  ch.rpc.getMultipleAccountsInfo=async(keys,options)=>{
+  ch.rpc.getMultipleAccountsInfoAndContext=async(keys,options)=>{
     requests++;assert.deepEqual(keys,[...legs,ch.client.lpPosition(dest,ch.signer)]);
     assert.deepEqual(options,{minContextSlot:72,commitment:"confirmed"});
-    return keys.map((_,i)=>({owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([i])}));
+    return {context:{slot:73},value:keys.map((_,i)=>({owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([i])}))};
   };
   t.mock.method(ch.client.program.coder.accounts,"decode",(name:string,data:Buffer)=>{
     assert.equal(name,data[0]===2?"lpPosition":"market"); return {authority:ch.signer,collateralMint:ch.client.collateralMint,index:data[0]};

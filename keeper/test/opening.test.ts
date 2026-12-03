@@ -20,6 +20,13 @@ function legacyOpening(ch:Chain,cond:string,end:number,ref:number) {
   return {v:1,k:"mirror",m:ch.client.marketPda(id).toBase58(),pm:{slug:"fixture",cond,token:"1"},
     g:null,label:"Fixture?",status:"opening",opening:{end,ref}};
 }
+function openingBook(pm:Polymarket,midpoint:()=>number) {
+  const time=Date.now();
+  pm.price=async token=>{
+    const mid=midpoint(),book={mid,bid:mid-.001,ask:mid+.001,time,observedAt:Date.now()};
+    pm["cache"].set(token,book);return book;
+  };
+}
 test("a legacy standalone create is seeded when a live midpoint returns to bootstrap odds",async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-opening-"));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -79,11 +86,11 @@ test("legacy first seed and preflight retry check the projected empty or already
   let publicSeed=false, keeperSeed=false, mid=.75, tries=0, hash=0;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"a",closed:false,
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
-  pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now(),observedAt:Date.now()});
+  openingBook(pm,()=>mid);
   const z=inversePhi(.85), depth=60, fixed=(n:number)=>bn(BigInt(Math.round(n*2**48)));
-  ch.market=async()=>({endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
+  ch.market=async(_,context)=>{if (context) context.slot=4;return {endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
     group:PublicKey.default,lZero:fixed(publicSeed?1:0),reserveNo:fixed(depth*(z*.85+phi(z))),
-    reserveYes:fixed(depth*(z*.85+phi(z)-z)),winningSide:0,resolved:false} as MarketAccount);
+    reserveYes:fixed(depth*(z*.85+phi(z)-z)),winningSide:0,resolved:false} as MarketAccount;};
   let simulations=0;
   ch.rpc.simulateTransaction=async()=>{assert.ok(publicSeed);simulations++;return {context:{slot:4},value:{err:null,logs:[]}};};
   ch.lp=async()=>keeperSeed ? {collateralDeposited:bn(c.seed)} as LpPositionAccount:null;
@@ -114,8 +121,8 @@ test("atomic standalone opens and seeds at fresh odds and reconciles its single 
   pm.market=async()=>parseMarket({slug,question:label,conditionId:cond,clobTokenIds:[token,"8"],outcomes:["Up","Down"],
     closed:false,endDate:new Date(end*1000).toISOString()});
   let reads=0, sends=0, hash=0, validated=false;
-  pm.price=async()=>{const mid=++reads<=2?.6234:.6578;return {mid,bid:mid-.001,ask:mid+.001,time:Date.now(),observedAt:Date.now()};};
-  ch.market=async()=>null; ch.lp=async()=>null;
+  openingBook(pm,()=>++reads<=2?.6234:.6578);
+  ch.market=async(_,context)=>{if (context) context.slot=3;return null;}; ch.lp=async()=>null;
   ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
   ch.freeCash=async()=>1e9-ch.reservedCash();
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:3},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:90}});
@@ -133,6 +140,13 @@ test("atomic standalone opens and seeds at fresh odds and reconciles its single 
     validated=true;throw new Error("response lost");
   };
   await refreshMirrors(ch,pm,r);assert.equal(sends,0);assert.equal(r.entries[0].status,"opening");
+  const usable=pm.usable.bind(pm);
+  pm.usable=async(token,opening)=>{
+    const book=await usable(token,opening);
+    if (ch.reservedCash()) pm["cache"].set(token,{...book,time:book.time+1});
+    return book;
+  };
+  await refreshMirrors(ch,pm,r);assert.equal(sends,0);assert.equal(ch.reservedCash(),0);pm.usable=usable;
   // A pre-upgrade intent can still carry a label sized for initialization alone.
   await writeFile(c.registry,JSON.stringify([{...r.entries[0],label}]));await r.load();
   await refreshMirrors(ch,pm,r);assert.equal(sends,1);assert.ok(validated);assert.ok(ch.account(r.entries[0].m).pending);
@@ -173,9 +187,9 @@ test("actual memo fits at the packet limit; one extra slug byte selects separate
     await writeFile(c.mirrors,JSON.stringify({binary:[{slug}],daily:[],group:[]}));
     pm.market=async()=>sources(slug,cond);
     let mid=.5, created=false;
-    pm.price=async()=>({mid,bid:mid-.001,ask:mid+.001,time:Date.now(),observedAt:Date.now()});
-    ch.market=async()=>created ? {name:[88],group:PublicKey.default,endTs:{toNumber:()=>end},initialPriceBps:5000,
-      lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount:null;
+    openingBook(pm,()=>mid);
+    ch.market=async(_,context)=>{if (context) context.slot=4;return created ? {name:[88],group:PublicKey.default,endTs:{toNumber:()=>end},initialPriceBps:5000,
+      lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount:null;};
     const sent:Transaction[]=[];
     ch.rpc.sendRawTransaction=async bytes=>{
       sent.push(Transaction.from(bytes));created=true;if(extra && sent.length===1) mid=.54;return "sig";

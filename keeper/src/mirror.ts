@@ -64,7 +64,7 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     if (!opening) throw new Error("Missing opening plan");
     const {end,group} = opening, key = new PublicKey(e.m);
     await ch.ready(e.m,true);
-    const existing = await ch.market(key);
+    const context=ch.poolContext(e.m),existing = await ch.market(key,context);
     const marketId = id(authority.toBase58(),e.g ?? "",e.pm.cond);
     if (!client.marketPda(marketId).equals(key) || (existing && (existing.endTs.toNumber() !== end ||
         (!existing.group.equals(PublicKey.default) && existing.group.toBase58() !== e.g))))
@@ -75,8 +75,8 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       log("manual",{m:e.m,why});
       await registry.status([e.m],"manual",why); return;
     }
-    let ref = opening.ref;
-    if (!existing && !group) ref = (await pm.usable(e.pm.token)).mid;
+    const openingBook=!existing && !group ? await pm.usable(e.pm.token,true) : undefined;
+    const ref=openingBook?.mid ?? opening.ref;
     const bps = existing?.initialPriceBps ?? (group ? Math.floor(10000/group.count) : Math.max(100,Math.min(9900,Math.round(ref*10000))));
     const price = bps/10000;
     if (!existing) {
@@ -86,7 +86,8 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       if (mapping.label!==e.label) await registry.openingLabel(e.m,mapping.label);
       if (packet.atomic) {
         await ch.send(packet.memo,packet.ixs,{
-          mapping,createsMarket:true,cost:ch.c.seed,expectedDeposit:ch.c.seed,beforeSubmit:async()=>{
+          mapping,createsMarket:true,cost:ch.c.seed,expectedDeposit:ch.c.seed,
+          finalCheck:ch.quoteCheck(pm,[e],[openingBook!],[context]),beforeSubmit:async()=>{
             const source=await pm.market(e.pm.slug);
             eligible(source);
             if (source.cond!==e.pm.cond || source.token!==e.pm.token || source.end!==end) throw new Error("Gamma opening identity changed");
@@ -125,31 +126,40 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       group:new PublicKey(e.g!),legIndex:group.index}));
     const cost=deposited || settlement ? 0 : amount;
     let followupPrice:number|undefined;
+    let finalCheck:()=>undefined;
     if (cost && existing && !existing.lZero.isZero() && await ch.depositBlocked(e.m,marketState(existing).price)) return;
     async function seedMemo() {
-      const m=await ch.market(key), observed=(await pm.usable(e.pm.token)).mid;
-      const at=Math.floor(Date.now()/1000);
-      if ((!m && !ch.c.dry) || m?.resolved || end<=at) throw new Error("Standalone seed market unavailable");
-      const boot=(m?.initialPriceBps || bps || 5000)/10000;
-      // Bootstrap sets reserves using today's depth but leaves lastAccrualTs at its stored value.
-      const projected=m && !m.lZero.isZero() ? marketState(m,at).price : m
-        ? capitalPhi(inversePhi(boot)*Math.sqrt((end-at)/(end-m.lastAccrualTs.toNumber()))) : boot;
+      const context=ch.poolContext(e.m),m=await ch.market(key,context),book=await pm.usable(e.pm.token,true),observed=book.mid;
+      const quoteCheck=ch.quoteCheck(pm,[e],[book],[context]);
+      function projectedPrice() {
+        const at=Math.floor(Date.now()/1000);
+        if ((!m && !ch.c.dry) || m?.resolved || end<=at) throw new Error("Standalone seed market unavailable");
+        const boot=(m?.initialPriceBps || bps || 5000)/10000;
+        // Bootstrap sets reserves using today's depth but leaves lastAccrualTs at its stored value.
+        const p=m && !m.lZero.isZero() ? marketState(m,at).price : m
+          ? capitalPhi(inversePhi(boot)*Math.sqrt((end-at)/(end-m.lastAccrualTs.toNumber()))) : boot;
+        if (!Number.isFinite(p) || Math.abs(observed-p)*100>ch.c.band+0.5+1e-12)
+          throw new Error("Standalone seed deferred: reference outside projected pool band");
+        return p;
+      }
+      finalCheck=()=>{quoteCheck();projectedPrice();};
+      const projected=projectedPrice();
       followupPrice=m && !m.lZero.isZero() ? projected : undefined;
-      if (!Number.isFinite(projected) || Math.abs(observed-projected)*100>ch.c.band+0.5+1e-12)
-        throw new Error("Standalone seed deferred: reference outside projected pool band");
       return action("deposit",e.m,"seed mirror",observed,projected,projected);
     }
     if (ixs.length) {
       const memo=action(settlement?"create":"deposit",e.m,settlement ? "attach expired leg (no deposit)" :
         group ? "seed and attach group leg" : "seed mirror",settlement?opening.ref:ref,price,price);
       const prepareDepositMemo=group ? async()=>{
-        const m=await ch.market(key);
+        const context=ch.poolContext(e.m),m=await ch.market(key,context);
+        finalCheck=ch.quoteCheck(pm,[e],null,[context]); // Equal opening seed uses the stored group plan.
         followupPrice=m && !m.lZero.isZero() ? marketState(m).price : undefined;
         return memo;
       } : seedMemo;
       const confirmed=await ch.send(memo,ixs,{cost,expectedDeposit:cost ? deposited+cost : undefined,
         validUntil:cost ? end*1000 : undefined,prepareDepositMemo:cost ? prepareDepositMemo : undefined,
-        beforeSubmit:cost && !group ? async()=>{await seedMemo();} : undefined,followupPrice:()=>followupPrice});
+        beforeSubmit:cost && !group ? async()=>{await pm.usable(e.pm.token);} : undefined,
+        finalCheck:cost ? ()=>finalCheck() : undefined,followupPrice:()=>followupPrice});
       if (cost && !ch.c.dry && confirmed===undefined) return;
     }
     if (!ch.c.dry) await registry.status([e.m],settlement || !group ? "tracking" : "aligning",

@@ -41,7 +41,7 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
       const next=Math.min(c.targetLiquidity,...totals.filter(n=>n>least));
       const amount=Math.min(next-least,c.topupChunk,room,Math.floor((cash-c.reserve)/tied.length));
       if (amount<1000) continue;
-      let validUntil:number|undefined, price:number;
+      let validUntil:number|undefined, price:number, finalCheck:()=>undefined;
       async function check() {
         const snapshot=await ch.fundingSnapshot(keys,market);
         if ((snapshot.lp?.collateralDeposited.toNumber() ?? 0)!==least) throw new Error("Keeper LP deposit changed");
@@ -59,13 +59,14 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
         const sum=e.g ? books.reduce((n,b)=>n+b.mid,0) : 1;
         if (Date.now()>=validUntil || !(sum>0) || books.some((b,j)=>quality(b,c) || Math.abs(states[j].price-b.mid/sum)*100>c.band+1e-12))
           throw new Error("Top-up outside target band");
+        finalCheck=ch.quoteCheck(pm,legs,books,snapshot.markets);
         const why=e.g ? "top up liquidity, normalized target "+(books[i].mid/sum).toFixed(4) : "top up liquidity";
         return action("deposit",e.m,why,books[i].mid,states[i].price,states[i].price);
       }
       const memo=await check();
       const ix=await ch.client.ix.depositLiquidity({signer:ch.signer,market,amount});
       submitting=true;
-      await ch.send(memo,[ix],{cost:amount,keepCash:c.reserve,expectedDeposit:least+amount,followupPrice:()=>price,validUntil,prepareDepositMemo:async()=>{
+      await ch.send(memo,[ix],{cost:amount,keepCash:c.reserve,expectedDeposit:least+amount,followupPrice:()=>price,validUntil,finalCheck:()=>finalCheck(),prepareDepositMemo:async()=>{
         if (await ch.freeCash()-c.reserve<amount*tied.length) throw new Error("Top-up reserve unavailable");
         return check();
       }});

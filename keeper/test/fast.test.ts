@@ -63,12 +63,13 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   t.mock.method(WebSocket.prototype,"send",(data:string)=>subscriptions.push(JSON.parse(data)));
   t.mock.method(WebSocket.prototype,"terminate",function(this:WebSocket){this.emit("close");});
   let blockhash=Keypair.generate().publicKey.toBase58(), finished=false, balanceReads=0;
-  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:90},value:{blockhash,lastValidBlockHeight:200}});
+  let expiry=200;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:90},value:{blockhash,lastValidBlockHeight:expiry}});
   ch.rpc.getBalanceAndContext=async()=>({context:{slot:1000},value:1e9});
   ch.rpc.getBlockHeight=async()=>100;
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:200},value:[finished && outcome==="confirmed" ?
     {confirmationStatus:"confirmed",slot:(ch.account(m).pending?.fast?.triggerSlot ?? 100)+1,confirmations:1,err:null} : null]});
-  ch.rpc.getEpochInfo=async()=>({absoluteSlot:190,blockHeight:finished ? 201 : 100,epoch:0,slotIndex:0,slotsInEpoch:300});
+  ch.rpc.getEpochInfo=async()=>({absoluteSlot:190,blockHeight:finished ? expiry+1 : 100,epoch:0,slotIndex:0,slotsInEpoch:300});
   ch.rpc.getFirstAvailableBlock=async()=>0;
   ch.balances=async(k,s=ch.confirmationSlot(m))=>{
     balanceReads++;
@@ -86,7 +87,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   const feed=new FastPath(ch,pm,r);
   t.after(()=>{ch.stopping=true;feed.close();});
   feed.start();
-  const socket=feed["socket"]!;
+  let socket=feed["socket"]!;
   Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});
   socket.emit("open");assert.deepEqual(subscriptions,r.entries.map((e,i)=>({jsonrpc:"2.0",method:"accountSubscribe",id:i+1,
     params:[e.m,{commitment:"confirmed",encoding:"base64"}]})));
@@ -98,11 +99,12 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   const book=(mid:number,id=token)=>updateBooks(pm["cache"],{event_type:"price_change",timestamp:Date.now(),
     price_changes:[{asset_id:id,best_bid:mid-.01,best_ask:mid+.01}]});
   const otherData=(await coder.encode("market",{...pool,reserveNo:fixed(20e6)})).toString("base64");
+  const httpPool=(id:string,p:typeof pool,slot:number)=>{ch.observePool(id,p,slot);ch.onMarket!(id,p,slot);};
   if (g) {
     book(.4,"103");feed.source(sibling,true);
     ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:99},value:{owner:ch.client.programId,data:Buffer.from(data,"base64"),lamports:1,executable:false}});
     await ch.market(new PublicKey(sibling));notice(97,otherData,43);
-    ch.onMarket!(sibling,{...pool,reserveNo:fixed(20e6)},96);
+    httpPool(sibling,{...pool,reserveNo:fixed(20e6)},96);
   }
   book(.62);feed.source(m,true);await ch.balances(key);await ch.refreshSol();
   ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);ch.onBalances!(m,{yes:1,no:1,usdc:0},9);
@@ -119,7 +121,22 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
       feed.source(m,true);await topUp(ch,pm,r);
       assert.equal(feed["tracked"].get(m)!.openAt,undefined);
     }
-    fetch.mock.restore();for (const read of reads) read.mock.restore();feed.source(m,true);
+    fetch.mock.restore();feed.source(m,true);book(.5);
+    const source=t.mock.method(pm,"market",async()=>({closed:false,token,cond:"cond"}));
+    const usable=t.mock.method(pm,"usable",async()=>pm.cached(token));
+    const snapshot=t.mock.method(ch,"fundingSnapshot",async()=>{
+      ch.observePool(m,longPool,40);return {markets:[longPool],lp:null};
+    });
+    let simulations=0;
+    ch.rpc.simulateTransaction=async()=>{
+      simulations++;notice(41);return {context:{slot:41},value:{err:null,logs:[]}};
+    };
+    ch.rpc.sendRawTransaction=async()=>assert.fail("stale top-up broadcast");
+    await topUp(ch,pm,r);
+    assert.equal(simulations,1);assert.equal(ch.reservedCash(),0);assert.equal(ch.account(m).exposure,0);
+    assert.ok(rows.some(l=>l.event==="topup_skip" && /current snapshot/.test(l.reason)));
+    source.mock.restore();usable.mock.restore();snapshot.mock.restore();book(.62);
+    for (const read of reads) read.mock.restore();feed.source(m,true);
   }
   let release!:()=>void;
   const submitted=new Promise<void>(resolve=>{release=resolve;});
@@ -135,14 +152,25 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     return pending.signature;
   };
   if (g) {
+    notice(99,data,43);
+    const getInfo=ch.rpc.getAccountInfoAndContext.bind(ch.rpc);
+    let complete!:()=>void;
+    ch.rpc.getAccountInfoAndContext=async(...args)=>{await new Promise<void>(r=>{complete=r;});return getInfo(...args);};
+    const prior=ch.market(new PublicKey(sibling));
+    feed["disconnect"]();feed["connect"]();socket=feed["socket"]!;
+    Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});
+    socket.emit("open");frame({id:1,result:42});frame({id:2,result:43});
+    complete();await prior;ch.rpc.getAccountInfoAndContext=getInfo;
+    notice(93);await sleep(5);assert.equal(sends.length,0);assert.equal(feed["tracked"].get(sibling)?.slowPool,undefined);
+    notice(99,data,43);assert.equal(feed["tracked"].get(sibling)?.latest?.slot,99);
     const send=ch.send.bind(ch);
     let checked=0;
-    let change=()=>ch.onMarket!(sibling,{...pool,reserveNo:fixed(20e6)},100);
+    let change=()=>httpPool(sibling,pool,100); // A newer slot alone invalidates the signed decision.
     ch.send=(memo,ixs,opts)=>send(memo,ixs,{...opts,beforeSubmit:async()=>{
       assert.ok(ch.account(m).pending);checked++;change();await opts?.beforeSubmit?.();
     }});
     notice(94);await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
-    ch.onMarket!(sibling,pool,101);
+    httpPool(sibling,pool,101);
     change=()=>book(.45,"103");notice(95);await until(()=>!ch.sending.has(m));
     assert.equal(checked,2);assert.equal(sends.length,0);assert.equal(ch.account(m).pending,undefined);assert.equal(feed["tracked"].get(m)!.queued,true);
     ch.send=send;book(.4,"103");
@@ -153,16 +181,26 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     const confirmation=ch.confirmationSlot.bind(ch);
     ch.confirmationSlot=(...markets)=>markets.includes(sibling)?102:confirmation(...markets);
     notice(99);await sleep(5);assert.equal(sends.length,0);
-    ch.onMarket!(sibling,pool,102);
+    httpPool(sibling,pool,102);
   }
   const walletSlot=ch.walletSlot.bind(ch);
-  if (!g) {ch.walletSlot=()=>11;ch.solSlot=11;}
+  if (!g) {feed["hash"]!.at-=4001;}
   notice(100);notice(100);notice(99);
   if (!g) {
     assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    ch.walletSlot=()=>11;ch.solSlot=11;await feed["refresh"]();
     ch.solSlot=10;ch.onBalances!(sibling,{yes:0,no:0,usdc:25e6},11);await feed["refresh"]();
     assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
-    await ch.refreshSol();ch.onBalances!(sibling,{yes:0,no:0,usdc:25e6},11);ch.walletSlot=walletSlot;
+    ch.freeCash=async()=>25e6;
+    let releaseCash!:()=>void;
+    const held=assert.rejects(ch.send({...action("create",sibling,"fixture",.5,.5,.5)},[],{cost:25e6,beforeSubmit:async()=>{
+      await new Promise<void>(resolve=>{releaseCash=resolve;});throw new Error("fixture release");
+    }}),/fixture release/);
+    await until(()=>!!releaseCash);
+    ch.onBalances!(sibling,{yes:0,no:0,usdc:25e6},11);ch.walletSlot=walletSlot;
+    assert.equal(ch.reservedCash(),25e6);assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    clearInterval(feed["timer"]); // Only the release callback can wake this notice.
+    releaseCash();await held;
   }
   await until(()=>sends.length===1);
   await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/in flight/);
@@ -188,6 +226,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   }
   await ch.ready(m);finished=false;
   if (outcome==="expired") {
+    expiry=300;await feed["refresh"]();
     notice(190);notice(102);await sleep(5);assert.equal(sends.length,1);
     notice(191);
   } else {
@@ -206,7 +245,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     await r.status([sibling],"manual","fixture status change");
     const next=feed["socket"]!;
     assert.notEqual(next,socket); next.emit("open");
-    assert.equal(subscriptions.length,3);assert.equal(subscriptions[2].params[0],m);
+    assert.equal(subscriptions.length,5);assert.equal(subscriptions[4].params[0],m);
     return;
   }
   let httpSlot=105;

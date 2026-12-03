@@ -225,7 +225,7 @@ export class Polymarket {
         if ("mid" in latest && latest.checkedAt!==undefined) return latest;
         throw new Error("REST book predates invalidation");
       }
-      const subscribed=this.tokens.has(token),checkedAt=latest?.checkedAt;
+      const subscribed=this.tokens.has(token) || !!(atRequest && latest),checkedAt=latest?.checkedAt;
       if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
       const p=parseBook(book);
       if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
@@ -244,7 +244,9 @@ export class Polymarket {
     if (reason) throw new Error(reason);
     return b;
   }
-  async usable(token: string) {
+  async usable(token: string, opening=false) {
+    // New opening plans need a REST-backed cache entry before the next subscription sync.
+    if (opening && !this.cache.has(token)) this.cache.set(token,{time:0});
     const p = await this.price(token);
     const reason = quality(p, this.c);
     if (reason) throw new Error(reason);

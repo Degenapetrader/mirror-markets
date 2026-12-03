@@ -32,7 +32,7 @@ test("closed ambiguous binary goes manual, exact final binary settles, claims re
   r.entries = sources.map((p,i)=>({v:1,k:"mirror",m:ch.client.marketPda(i).toBase58(),g:null,pm:{
     token:p.token,cond:p.cond,slug:p.slug},label:p.question,status:"tracking"}));
   pm.market = async slug=>sources.find(p=>p.slug===slug)!;
-  ch.client.fetchMarket = async key=>markets[r.entries.findIndex(e=>e.m===key.toBase58())];
+  ch.market = async key=>markets[r.entries.findIndex(e=>e.m===key.toBase58())];
   let payout = 0, expectedSlot: number | undefined;
   const lp = {shares:bn(1n<<48n),yesPerShareCheckpoint:bn(0),noPerShareCheckpoint:bn(0),excessYes:bn(0),excessNo:bn(1e6)} as LpPositionAccount;
   ch.client.fetchLpPosition = async()=>lp;
@@ -60,7 +60,7 @@ test("closed ambiguous binary goes manual, exact final binary settles, claims re
   assert.equal(payout,0);
   // During an outage, a worthwhile pair still redeems, but dust residuals/pairs do not.
   const m=markets[1],e=r.entries[1];
-  r.entries=[e]; ch.client.fetchMarket=async()=>m; m.resolved=false;m.winningSide=0;m.endTs=bn(end+86400);
+  r.entries=[e]; ch.market=async()=>m; m.resolved=false;m.winningSide=0;m.endTs=bn(end+86400);
   await r.status([e.m],"tracking","test setup"); lp.excessNo=bn(274); pm.market=async()=>{throw new Error("offline");};
   let pairs=274;
   ch.balances=async()=>({yes:pairs,no:pairs,usdc:0});

@@ -50,9 +50,8 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({}),ch=new Chain(c,Keypair.generate(),file),pm=new Polymarket(c),r=new Registry("",true);
   const key=ch.client.marketPda(11),m=key.toBase58(), token="101", now=Math.floor(Date.now()/1000);
-  const g=outcome==="expired" ? ch.client.groupPda(12).toBase58() : null, sibling=ch.client.marketPda(13).toBase58();
-  r.entries=[{v:1,k:"mirror",m,g,label:"Push fixture",pm:{slug:"fixture",cond:"cond",token},status:"tracking"}];
-  if (g) r.entries.push({...r.entries[0],m:sibling,pm:{slug:"other",cond:"other",token:"103"}});
+  const other=ch.client.marketPda(13).toBase58();
+  r.entries=[{v:1,k:"mirror",m,g:null,label:"Push fixture",pm:{slug:"fixture",cond:"cond",token},status:"tracking"}];
   await writeFile(file,JSON.stringify({wallet:ch.signer.toBase58(),program:c.program,accounts:{[m]:{exposure:0,alignedSpend:0}}}));
   t.mock.method(Connection.prototype,"getGenesisHash",async()=>"fixture-devnet");
   await ch.load(true);
@@ -76,7 +75,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     const b={yes:0,no:0,usdc:25e6};ch.onBalances?.(k.toBase58(),b,s);return b;
   };
   const fixed=(n:number)=>bn(BigInt(Math.round(n*2**48)));
-  const pool={authority:ch.signer,collateralMint:ch.client.collateralMint,group:g ? new PublicKey(g) : PublicKey.default,marketId:bn(11),
+  const pool={authority:ch.signer,collateralMint:ch.client.collateralMint,group:PublicKey.default,marketId:bn(11),
     yesMint:ch.client.yesMint(key),noMint:ch.client.noMint(key),vault:key,startTs:bn(now),endTs:bn(now+10000),
     lZero:fixed(20e6/100),reserveYes:fixed(20e6/Math.sqrt(2*Math.PI)),reserveNo:fixed(20e6/Math.sqrt(2*Math.PI)),
     lastAccrualTs:bn(now),cumYesPerShare:bn(0),cumNoPerShare:bn(0),totalYesDistributed:bn(0),totalNoDistributed:bn(0),
@@ -93,24 +92,16 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     params:[e.m,{commitment:"confirmed",encoding:"base64"}]})));
   const frame=(v:unknown)=>socket.emit("message",Buffer.from(JSON.stringify(v)),false);
   frame({id:1,result:42});
-  if (g) frame({id:2,result:43});
   const notice=(slot:number,bytes=data,subscription=42)=>frame({method:"accountNotification",params:{subscription,result:{
     context:{slot},value:{owner:c.program,data:[bytes,"base64"]}}}});
   const book=(mid:number,id=token)=>updateBooks(pm["cache"],{event_type:"price_change",timestamp:Date.now(),
     price_changes:[{asset_id:id,best_bid:mid-.01,best_ask:mid+.01}]});
   const otherData=(await coder.encode("market",{...pool,reserveNo:fixed(20e6)})).toString("base64");
-  const httpPool=(id:string,p:typeof pool,slot:number)=>{ch.observePool(id,p,slot);ch.onMarket!(id,p,slot);};
-  if (g) {
-    book(.4,"103");feed.source(sibling,true);
-    ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:99},value:{owner:ch.client.programId,data:Buffer.from(data,"base64"),lamports:1,executable:false}});
-    await ch.market(new PublicKey(sibling));notice(97,otherData,43);
-    httpPool(sibling,{...pool,reserveNo:fixed(20e6)},96);
-  }
   book(.62);feed.source(m,true);await ch.balances(key);await ch.refreshSol();
   ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);ch.onBalances!(m,{yes:1,no:1,usdc:0},9);
   assert.equal(feed["tracked"].get(m)!.inventory!.yes,0);assert.equal(feed["cash"]!.usdc,25e6);
   const sends:Transaction[]=[];
-  if (!g) {
+  if (outcome==="confirmed") {
     const longPool={...pool,endTs:bn(now+86400)};
     const reads=[t.mock.method(ch,"freeCash",async()=>c.reserve+c.topupChunk),t.mock.method(ch,"market",async()=>longPool),
       t.mock.method(ch,"lp",async()=>null),t.mock.method(ch,"fundingSnapshot",async()=>({markets:[longPool],lp:null}))];
@@ -151,33 +142,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     }
     return pending.signature;
   };
-  if (g) {
-    notice(99,data,43);
-    const getInfo=ch.rpc.getAccountInfoAndContext.bind(ch.rpc);
-    let complete!:()=>void;
-    ch.rpc.getAccountInfoAndContext=async(...args)=>{await new Promise<void>(r=>{complete=r;});return getInfo(...args);};
-    const prior=ch.market(new PublicKey(sibling));
-    feed["disconnect"]();feed["connect"]();socket=feed["socket"]!;
-    Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});
-    socket.emit("open");frame({id:1,result:42});frame({id:2,result:43});
-    complete();await prior;ch.rpc.getAccountInfoAndContext=getInfo;
-    notice(93);await sleep(5);assert.equal(sends.length,0);assert.equal(feed["tracked"].get(sibling)?.slowPool,undefined);
-    const idleReplay=t.mock.method(feed as any,"decide");
-    notice(99,data,43);assert.equal(feed["tracked"].get(sibling)?.latest?.slot,99);
-    assert.equal(idleReplay.mock.callCount(),0);idleReplay.mock.restore();
-    const send=ch.send.bind(ch);
-    let checked=0;
-    let change=()=>httpPool(sibling,pool,100); // A newer slot alone invalidates the signed decision.
-    ch.send=(memo,ixs,opts)=>send(memo,ixs,{...opts,beforeSubmit:async()=>{
-      assert.ok(ch.account(m).pending);checked++;change();await opts?.beforeSubmit?.();
-    }});
-    notice(94);await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
-    httpPool(sibling,pool,101);
-    change=()=>book(.45,"103");notice(95);await until(()=>!ch.sending.has(m));
-    assert.equal(checked,2);assert.equal(sends.length,0);assert.equal(ch.account(m).pending,undefined);assert.equal(feed["tracked"].get(m)!.queued,true);
-    ch.send=send;book(.4,"103");
-  }
-  if (!g) {
+  if (outcome==="confirmed") {
     const send=ch.send.bind(ch);
     ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:96},value:{owner:ch.client.programId,
       data:Buffer.from(otherData,"base64"),lamports:1,executable:false}});
@@ -191,14 +156,8 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   }
   notice(98);notice(98,otherData);notice(98);
   await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
-  if (g) {
-    const confirmation=ch.confirmationSlot.bind(ch);
-    ch.confirmationSlot=(...markets)=>markets.includes(sibling)?102:confirmation(...markets);
-    notice(99);await sleep(5);assert.equal(sends.length,0);
-    httpPool(sibling,pool,102);
-  }
   const walletSlot=ch.walletSlot.bind(ch);
-  if (!g) {
+  if (outcome==="confirmed") {
     const tracked=feed["tracked"].get(m)!;
     feed["hash"]!.at-=4001;notice(99);assert.equal(tracked.queued,true);
     feed["disconnect"]();feed["connect"]();socket=feed["socket"]!;
@@ -210,25 +169,45 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     feed["hash"]!.at-=4001;ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);
     assert.equal(decisions.mock.callCount(),2);assert.equal(tracked.queued,true);
     feed["disconnect"]();feed["connect"]();socket=feed["socket"]!;
-    Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});socket.emit("open");frame({id:1,result:42});
+    Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});socket.emit("open");
+    let releaseRead!:()=>void;
+    const preAck=new Promise<void>(resolve=>{releaseRead=resolve;});
+    ch.rpc.getAccountInfoAndContext=async()=>{await preAck;return {context:{slot:101},value:{
+      owner:ch.client.programId,data:Buffer.from(data,"base64"),lamports:1,executable:false}};};
+    const prior=ch.market(key);
+    frame({id:1,result:42});releaseRead();await prior;
     ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);await feed["refresh"]();
     notice(99);assert.equal(decisions.mock.callCount(),2);assert.equal(tracked.latest,undefined);assert.equal(sends.length,0);
     feed["hash"]!.at-=4001;
-    notice(100);assert.equal(decisions.mock.callCount(),3);assert.equal(tracked.queued,true);decisions.mock.restore();
+    await ch.market(key);assert.equal(decisions.mock.callCount(),3);assert.equal(tracked.queued,true);decisions.mock.restore();
+  } else {
+    pm["cache"].set(token,{time:Date.now()});notice(100);
+    const received=feed["tracked"].get(m)!.latest!.at;
+    feed["disconnect"]();feed["connect"]();socket=feed["socket"]!;
+    Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});socket.emit("open");frame({id:1,result:42});
+    notice(100);assert.equal(feed["tracked"].get(m)!.latest!.at,received);
+    assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    book(.62);await feed["refresh"]();
   }
   notice(100);notice(100);notice(99);
-  if (!g) {
+  if (outcome==="confirmed") {
+    assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    pm["cache"].set(token,{time:Date.now()});await feed["refresh"]();
+    assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    feed["cash"]!.at-=c.staleSecs*1000+1;book(.62);await feed["refresh"]();
+    assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    ch.solAt-=c.staleSecs*1000+1;ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);
     assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
     ch.walletSlot=()=>11;ch.solSlot=11;await feed["refresh"]();
-    ch.solSlot=10;ch.onBalances!(sibling,{yes:0,no:0,usdc:25e6},11);await feed["refresh"]();
+    ch.solSlot=10;ch.onBalances!(other,{yes:0,no:0,usdc:25e6},11);await feed["refresh"]();
     assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
     ch.freeCash=async()=>25e6;
     let releaseCash!:()=>void;
-    const held=assert.rejects(ch.send({...action("create",sibling,"fixture",.5,.5,.5)},[],{cost:25e6,beforeSubmit:async()=>{
+    const held=assert.rejects(ch.send({...action("create",other,"fixture",.5,.5,.5)},[],{cost:25e6,beforeSubmit:async()=>{
       await new Promise<void>(resolve=>{releaseCash=resolve;});throw new Error("fixture release");
     }}),/fixture release/);
     await until(()=>!!releaseCash);
-    ch.onBalances!(sibling,{yes:0,no:0,usdc:25e6},11);ch.walletSlot=walletSlot;
+    ch.onBalances!(other,{yes:0,no:0,usdc:25e6},11);ch.walletSlot=walletSlot;
     assert.equal(ch.reservedCash(),25e6);assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
     clearInterval(feed["timer"]); // Only the release callback can wake this notice.
     releaseCash();await held;
@@ -240,8 +219,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   assert.equal(balanceReads,1);
   const tx=sends[0], memo=JSON.parse(tx.instructions.at(-1)!.data.toString());
   assert.equal(memo.ref,.62);assert.equal(memo.k,"trade");
-  const target=g ? .62/1.02 : .62;
-  if (g) assert.match(memo.why,/group sum 1.0000 .*raw ref sum 1.0200, normalized sum 1.0000, normalized target 0.6078/);
+  const target=.62;
   const timing=ch.account(m).pending!.fast!;
   const floor=Number(tx.instructions.at(-2)!.data.readBigUInt64LE(tx.instructions.at(-2)!.data.length-8));
   assert.ok([timing.receivedAt,timing.decidedAt].some(at=>sizeTrade(pool,target,{yes:0,no:0,usdc:25e6,exposure:0},
@@ -251,7 +229,7 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   book(.72);notice(102);notice(102);assert.equal(sends.length,1);
   finished=true;blockhash=Keypair.generate().publicKey.toBase58();
   let refreshed!:()=>void;
-  if (!g) {
+  if (outcome==="confirmed") {
     const balances=ch.balances, gate=new Promise<void>(resolve=>{refreshed=resolve;});
     ch.balances=async(k,s)=>{await gate;return balances(k,s);};
   }
@@ -265,21 +243,15 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     refreshed();
   }
   await until(()=>sends.length===2 && !ch.sending.has(m));
-  assert.equal(ch.account(m).pending?.fast?.triggerSlot,g?191:103);
+  assert.equal(ch.account(m).pending?.fast?.triggerSlot,outcome==="expired"?191:103);
   assert.equal(JSON.parse(sends[1].instructions.at(-1)!.data.toString()).ref,.72);
   const record=rows.find(l=>l.event==="fast_trade")!;
   assert.equal(record.triggerSlot,100);assert.equal(record.landingSlot,outcome==="confirmed"?101:null);
   assert.equal(record.slotsToLand,outcome==="confirmed"?1:null);
   assert.ok(record.receivedAt<=record.decidedAt && record.decidedAt<=record.sentAt);
   finished=true;await ch.ready(m);
-  if (g) {
-    await r.status([sibling],"manual","fixture status change");
-    const next=feed["socket"]!;
-    assert.notEqual(next,socket); next.emit("open");
-    assert.equal(subscriptions.length,5);assert.equal(subscriptions[4].params[0],m);
-    return;
-  }
-  let httpSlot=105;
+  if (outcome==="expired") return;
+  let httpSlot=feed["tracked"].get(m)!.eligibleAfter;
   ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:httpSlot},value:{owner:ch.client.programId,data:Buffer.from(data,"base64"),lamports:1,executable:false}});
   ch.lp=async()=>null;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"cond",outcomes:["Yes","No"],
@@ -287,6 +259,9 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   pm.usable=async()=>pm.cached(token);
   const slow:Transaction[]=[];
   ch.rpc.sendRawTransaction=async bytes=>{slow.push(Transaction.from(bytes));return ch.account(m).pending!.signature;};
+  ch.freeCash=async()=>{notice(httpSlot,otherData);return 25e6;};
+  await track(ch,pm,r,feed);assert.equal(slow.length,0);assert.equal(ch.account(m).pending,undefined);
+  assert.equal(ch.poolContext(m).hash,null);httpSlot++;
   let reservations=0;
   ch.freeCash=async()=>{if (++reservations===1) book(.76);return 25e6;};
   const exposure=ch.account(m).exposure,started=Math.floor(Date.now()/1000);
@@ -306,10 +281,11 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   await until(()=>!!feed["socket"] && feed["socket"]!==socket);
   feed["socket"]!.emit("open");assert.equal(subscriptions.length,4);
 });
-test("terminal subscription rejection admits a fresh HTTP group quote and disables push for that leg",async t=>{
+test("only standalone tracking markets subscribe and confirmed HTTP quotes proceed during subscription backoff",async t=>{
   const c=config({}),ch=new Chain(c,Keypair.generate()),r=new Registry("",true),pm=new Polymarket(c);
-  const keys=[ch.client.marketPda(1),ch.client.marketPda(2)],g=ch.client.groupPda(1).toBase58();
-  r.entries=keys.map((k,i)=>({v:1,k:"mirror",status:"tracking",m:k.toBase58(),g,label:"group",pm:{slug:"leg"+i,cond:"leg"+i,token:String(i)}}));
+  const keys=[1,2,3,4].map(i=>ch.client.marketPda(i)),g=ch.client.groupPda(1).toBase58();
+  r.entries=keys.map((k,i)=>({v:1,k:"mirror",status:"tracking",m:k.toBase58(),g:i<2 ? null : g,label:"fixture",
+    pm:{slug:i===1?"btc-updown-1d-1796144400":"fixture"+i,cond:"cond"+i,token:String(i)}}));
   ch.devnetVerified=true;
   ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:6},value:{blockhash:PublicKey.default.toBase58(),lastValidBlockHeight:100}});
   ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:6},value:{lamports:1,executable:false,owner:ch.client.programId,data:Buffer.from([1])}});
@@ -320,13 +296,19 @@ test("terminal subscription rejection admits a fresh HTTP group quote and disabl
   const feed=new FastPath(ch,pm,r);t.after(()=>{ch.stopping=true;feed.close();});feed.start();
   const socket=feed["socket"]!;Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});socket.emit("open");
   const frame=(v:unknown)=>socket.emit("message",Buffer.from(JSON.stringify(v)),false);
-  frame({id:1,result:41});
-  const quote=async()=>ch.quoteCheck(pm,r.entries,null,(await Promise.all(keys.map(k=>ch.market(k)))).map(p=>p!));
-  const waiting=await quote();assert.throws(waiting,/current snapshot/);
-  frame({id:2,error:{code:-32602}});assert.throws(waiting,/current snapshot/);
-  assert.doesNotThrow(await quote());assert.equal(ch.awaitingSubscription!(r.entries[1].m),false);
+  assert.deepEqual(requests,keys.slice(0,2).map(k=>k.toBase58()));
+  const prepared=ch.quoteCheck(pm,[r.entries[1]],null,[(await ch.market(keys[1]))!]);
+  frame({id:1,error:{code:429}});frame({id:2,error:{code:-32602}});
+  assert.doesNotThrow(prepared);
+  for (const indexes of [[0],[1],[2,3]]) {
+    const pools=await Promise.all(indexes.map(i=>ch.market(keys[i])));
+    assert.doesNotThrow(ch.quoteCheck(pm,indexes.map(i=>r.entries[i]),null,pools.map(p=>p!)));
+  }
   feed["disconnect"]();feed["connect"]();feed["socket"]!.emit("open");
   assert.deepEqual(requests,[r.entries[0].m,r.entries[1].m,r.entries[0].m]);
+  const active=feed["socket"];await r.status([r.entries[2].m],"aligning","group update");assert.equal(feed["socket"],active);
+  await r.status([r.entries[0].m],"manual","standalone update");assert.notEqual(feed["socket"],active);
+  feed["socket"]!.emit("open");assert.equal(requests.length,3);
 });
 test("invalid tracking entries and individual subscription errors leave healthy subscriptions active",t=>{
   t.mock.timers.enable({apis:["setTimeout","setInterval"]});

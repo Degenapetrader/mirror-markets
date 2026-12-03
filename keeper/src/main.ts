@@ -44,27 +44,44 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       fast?.source(e.m,!p.closed); return p;
     } catch (error) {fast?.source(e.m,false);throw error;}
   }
-  async function maintain(e: Entry, m: MarketAccount, ref: number | null, waiting=false,target?:number) {
-    const key = new PublicKey(e.m), state = marketState(m), pool = state.price;
-    const targetWhy=target===undefined ? "" : ", normalized target "+target.toFixed(4);
+  async function maintain(e: Entry, m: MarketAccount, reference: number | null | Entry[], waiting=false) {
+    const key = new PublicKey(e.m);
+    function packet(k:"claim"|"redeem",why:string) {
+      const entries=Array.isArray(reference) ? reference : [e],price=marketState(m).price;
+      let books:Price[]|null=null,ref=typeof reference==="number" ? reference : null;
+      if (Array.isArray(reference)) {
+        try {books=entries.map(leg=>pm.cached(leg.pm.token));} catch { /* Maintenance can proceed without a live reference. */ }
+        if (books) {
+          ref=books[entries.indexOf(e)].mid;
+          if (e.g) why+=", normalized target "+(ref/books.reduce((sum,b)=>sum+b.mid,0)).toFixed(4);
+        }
+      }
+      return {memo:action(k,e.m,why,ref,price,k==="redeem" ? price : null),finalCheck:ch.quoteCheck(pm,[e],books,[m],entries)};
+    }
     const lp = await ch.lp(key);
     let claimSlot;
     if (lp && !lp.shares.isZero()) {
       const r = residuals(m,lp,now());
-      if (r.yes*pool+r.no*(1-pool) >= 1e6)
-        claimSlot = await ch.send(action("claim",e.m,"claim accrued LP outcomes"+targetWhy,ref,pool,null),
-          [...ch.atas(key),await client.ix.claimLpResiduals({signer,market:key})]);
+      const price=marketState(m).price;
+      if (r.yes*price+r.no*(1-price) >= 1e6) {
+        const {memo,finalCheck}=packet("claim","claim accrued LP outcomes");
+        claimSlot = await ch.send(memo,[...ch.atas(key),await client.ix.claimLpResiduals({signer,market:key})],{finalCheck});
+      }
     }
     const b = await ch.balances(key,claimSlot);
+    if (claimSlot!==undefined && (m.resolved ? !waiting && (b.yes || b.no) : Math.min(b.yes,b.no)>=1e6)) m=await pool(key);
     if (m.resolved) {
       if (waiting) return;
-      if (b.yes || b.no) await ch.send(action("claim",e.m,"redeem settled outcomes",ref,pool,null),
-        [...ch.atas(key),await client.ix.claimWinnings({signer,market:key})],{cost:-(m.winningSide===1 ? b.yes : b.no)});
+      if (b.yes || b.no) {
+        const {memo,finalCheck}=packet("claim","redeem settled outcomes");
+        await ch.send(memo,[...ch.atas(key),await client.ix.claimWinnings({signer,market:key})],
+          {cost:-(m.winningSide===1 ? b.yes : b.no),finalCheck});
+      }
       if (!c.dry) await registry.status([e.m],"settled","settlement and claims confirmed");
     } else if (Math.min(b.yes,b.no) >= 1e6) {
       const amount = Math.min(b.yes,b.no);
-      await ch.send(action("redeem",e.m,"redeem matched YES and NO"+targetWhy,ref,pool,pool),
-        [...ch.atas(key),await client.ix.redeemPair({signer,market:key,amount})],{cost:-amount});
+      const {memo,finalCheck}=packet("redeem","redeem matched YES and NO");
+      await ch.send(memo,[...ch.atas(key),await client.ix.redeemPair({signer,market:key,amount})],{cost:-amount,finalCheck});
     }
   }
   async function fresh(e: Entry, quoted: Price) {
@@ -136,10 +153,10 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     const key = new PublicKey(e.m), m = await pool(key), s = marketState(m);
     if (!m.group.equals(PublicKey.default)) throw new Error("Expected standalone market");
     if (m.resolved) { await maintain(e,m,s.price); return; }
-    let ref: number | null = null;
+    let live:Entry[]|null=null;
     let p;
     try { p = await source(e); } catch (error) {
-      log("skip",{m:e.m,reason:message(error)}); await maintain(e,m,ref); return;
+      log("skip",{m:e.m,reason:message(error)}); await maintain(e,m,null); return;
     }
     if (p.closed || s.expired) {
       const side = resolution(p);
@@ -156,10 +173,10 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       return;
     }
     await guard(e.m,async()=>{
-      const price = await pm.usable(p.token); ref=price.mid;
+      const price = await pm.usable(p.token); live=[e];
       await trade(e,m,price,false);
     });
-    await maintain(e,c.dry ? m : await pool(key),ref);
+    await maintain(e,c.dry ? m : await pool(key),live);
   }
   async function guard(m: string, f:()=>Promise<void>) {
     if (ch.stopping) return;
@@ -195,7 +212,6 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       });
     }
     if (group.resolved) {
-      for (const e of legs) fast?.source(e.m,false);
       await cascade(group.winningLeg); return;
     }
     if (group.endTs.toNumber() <= now()) {
@@ -259,22 +275,22 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     let initial:Refs|undefined;
     await guard(g,async()=>{initial=await references();});
     for (const [i,e] of legs.entries()) {
-      let m = markets[i], ref: number | null = null, target:number|undefined;
+      let m = markets[i], live:Entry[]|null=null;
       if (!m) continue;
       const key = new PublicKey(e.m);
       await guard(e.m,async()=>{
         const p = await source(e);
         if (p.closed || m!.resolved || !initial) throw new Error("Group leg closed or reference unavailable");
         if (initial.raw.some(p=>Date.now()-p.observedAt>c.staleSecs*500)) initial=await references();
-        let refs=initial; ref=refs.raw[i].mid; target=refs.targets[i].mid;
+        let refs=initial; live=legs;
         while (!ch.stopping && (!aligning || !aligned(m!,refs.targets[i]))) {
           if (!await trade(e,m!,refs.targets[i],aligning,sum(),forLeg(i)) || c.dry) break;
           markets[i] = m = await pool(key);
           if (!aligning) break;
-          initial=refs=await references(); ref=refs.raw[i].mid; target=refs.targets[i].mid;
+          initial=refs=await references();
         }
       });
-      await guard(e.m,async()=>maintain(e,await pool(key),ref,false,target));
+      await guard(e.m,async()=>maintain(e,await pool(key),live));
     }
     const total=sum();
     if (ch.stopping || (!aligning && (total===undefined || Math.abs(total-1)*100<=c.band+0.5))) return;

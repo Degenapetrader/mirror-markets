@@ -102,7 +102,6 @@ export class Chain {
   onMarket?:(m:string,pool:MarketAccount,slot:number)=>void;
   onDiscard?:(m:string)=>void;
   onCashReleased?:()=>void;
-  awaitingSubscription?:(m:string)=>boolean;
   private poolHeads=new Map<string,PoolContext>();
   private contexts=new WeakMap<MarketAccount,PoolContext>();
   private finalizedHeight=0;
@@ -279,7 +278,8 @@ export class Chain {
     finally { this.sending.delete(memo.m); this.onUnlock?.(memo.m); }
   }
   private checkSubmission(m:string,pending:Pending,options:SendOptions,opens:boolean,depositPrice?:number,validUntil?:number) {
-    if ((pending.kind==="trade" || (pending.cost>0 && (pending.kind==="deposit" || opens))) && !options.finalCheck)
+    if ((pending.kind==="trade" || pending.kind==="claim" || pending.kind==="redeem" ||
+        (pending.cost>0 && (pending.kind==="deposit" || opens))) && !options.finalCheck)
       throw new Error("Missing signed quote inputs");
     options.finalCheck?.();
     if (this.stopping || this.state.accounts[m]?.pending!==pending) throw new Error("Submission reservation no longer active");
@@ -460,19 +460,18 @@ export class Chain {
     if (pool) this.contexts.set(pool,{slot,generation,hash});
     return generation===head.generation && head.hash!==null;
   }
-  quoteCheck(pm:Polymarket,entries:Entry[],books:Price[]|null,pools:(MarketAccount|PoolContext)[]) {
+  quoteCheck(pm:Polymarket,entries:Entry[],books:Price[]|null,pools:(MarketAccount|PoolContext)[],bookEntries=entries) {
     const contexts=pools.map(p=>"generation" in p ? p : this.contexts.get(p));
     return ():undefined=>{
+      if (books) for (const [i,e] of bookEntries.entries()) {
+        const current=pm.cached(e.pm.token),quote=books[i];
+        if (!quote || current.time!==quote.time || current.mid!==quote.mid || current.bid!==quote.bid || current.ask!==quote.ask)
+          throw new Error("Contributing book changed before submission");
+      }
       for (const [i,e] of entries.entries()) {
-        if (books) {
-          const current=pm.cached(e.pm.token),quote=books[i];
-          if (!quote || current.time!==quote.time || current.mid!==quote.mid || current.bid!==quote.bid || current.ask!==quote.ask)
-            throw new Error("Contributing book changed before submission");
-        }
         const context=contexts[i],head=this.poolContext(e.m);
         if (!context || head.hash===null || (context.slot===head.slot && context.hash!==head.hash) ||
-            context.generation!==head.generation || context.slot<Math.max(head.slot,this.confirmationSlot(e.m)) ||
-            (entries.length>1 && this.awaitingSubscription?.(e.m)))
+            context.slot<Math.max(head.slot,this.confirmationSlot(e.m)))
           throw new Error("Contributing pool awaits current snapshot");
       }
     };

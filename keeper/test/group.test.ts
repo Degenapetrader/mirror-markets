@@ -204,6 +204,18 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   assert.equal(calls.length,beforeRestart);assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]);
   delete accounts.get(blocked)!.deposit_infeasible;deposits.set(blocked,c.openSeed+c.seed);
   rawScale=1.15;
+  const maintenanceSend=ch.send,maintenanceBalances=ch.balances;
+  ch.balances=async key=>key.toBase58()===blocked ? {yes:1e6,no:1e6,usdc:0} : maintenanceBalances(key);
+  let redeems=0;
+  ch.send=async(memo,ixs,opts)=>{
+    if (memo.k==="redeem") {
+      redeems++;assert.equal(memo.ref,Number((.7*rawScale).toFixed(4)));assert.match(memo.why,/normalized target 0.7000/);
+      const token=r.entries[1].pm.token,b=pm.cached(token);pm["cache"].set(token,{...b,time:b.time+1});
+    }
+    return maintenanceSend(memo,ixs,opts);
+  };
+  const beforeRedeem=calls.length;await track(ch,pm,r);assert.equal(redeems,1);assert.equal(calls.length,beforeRedeem);
+  ch.send=maintenanceSend;ch.balances=maintenanceBalances;
   const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
   setPrice(markets.get(r.entries[0].m)!,.6);

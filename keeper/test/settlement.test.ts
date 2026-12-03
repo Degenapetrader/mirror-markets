@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import type { MarketAccount, LpPositionAccount } from "@pm-amm/sdk";
 import { Chain } from "../src/chain.ts";
-import { config } from "../src/config.ts";
+import { config, root } from "../src/config.ts";
 import { fatal,track } from "../src/main.ts";
 import { Polymarket, parseMarket } from "../src/polymarket.ts";
 import { Registry } from "../src/registry.ts";
@@ -18,6 +20,45 @@ test("fatal process events log JSON and exit nonzero",t=>{
   }
 });
 const {bn}:typeof import("@pm-amm/sdk") = createRequire(import.meta.url)("@pm-amm/sdk");
+test("slow claims and redeems validate the signed pool and book and can proceed with a null reference",async t=>{
+  const dir=await mkdtemp(join(root,"keeper","test-maintenance-"));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,"journal.json"),c=config({}),ch=new Chain(c,Keypair.generate(),file),pm=new Polymarket(c),r=new Registry("",true);
+  const key=ch.client.marketPda(1),m=key.toBase58(),end=Math.floor(Date.now()/1000)+3600;
+  r.entries=[{v:1,k:"mirror",m,g:null,status:"tracking",label:"fixture",pm:{token:"1",slug:"fixture",cond:"cond"}}];
+  await writeFile(file,JSON.stringify({wallet:ch.signer.toBase58(),program:c.program,accounts:{[m]:{exposure:3e6,alignedSpend:0}}}));await ch.load();
+  pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",outcomes:["Yes","No"],clobTokenIds:["1","2"],conditionId:"cond",
+    endDate:new Date(end*1000).toISOString(),closed:false});
+  const time=Date.now(),book={mid:.5,bid:.49,ask:.51,time,observedAt:time};
+  pm.usable=async token=>pm.cached(token);
+  let slot=10,residual=2e6,hash=0,change="pool",resolved=false;
+  ch.rpc.getAccountInfoAndContext=async()=>({context:{slot},value:{owner:ch.client.programId,data:Buffer.from([1]),lamports:1,executable:false}});
+  t.mock.method(ch.client.program.coder.accounts,"decode",()=>({authority:ch.signer,collateralMint:ch.client.collateralMint,group:PublicKey.default,
+    endTs:bn(end),lastAccrualTs:bn(end-3600),lZero:bn(0),reserveYes:bn(0),reserveNo:bn(0),
+    cumYesPerShare:bn(0),cumNoPerShare:bn(0),totalLpShares:bn(1),winningSide:resolved?1:0,resolved}));
+  ch.lp=async()=>({shares:bn(1),yesPerShareCheckpoint:bn(0),noPerShareCheckpoint:bn(0),excessYes:bn(residual),excessNo:bn(0)} as LpPositionAccount);
+  ch.balances=async()=>({yes:1e6,no:1e6,usdc:0});
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot},value:{blockhash:ch.client.marketPda(++hash).toBase58(),lastValidBlockHeight:100}});
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:++slot},value:[{slot,confirmationStatus:"confirmed",confirmations:1,err:null}]});
+  ch.rpc.getBlockHeight=async()=>1;
+  const sent:{k:string;ref:number|null}[]=[],send=ch.send.bind(ch);
+  ch.rpc.sendRawTransaction=async bytes=>{sent.push(JSON.parse(Transaction.from(bytes).instructions.at(-1)!.data.toString()));return "sent";};
+  ch.send=(memo,ixs,opts)=>send(memo,ixs,{...opts,beforeSubmit:async()=>{
+    assert.ok(ch.account(m).pending);
+    if (change==="pool") {slot++;await ch.market(key);}
+    if (change==="book") pm["cache"].set("1",{...book,time:time+1});
+  }});
+  for (residual of [2e6,0]) for (change of ["pool","book"]) {
+    pm["cache"].set("1",book);await track(ch,pm,r);
+    assert.equal(sent.length,0);assert.equal(ch.account(m).pending,undefined);
+  }
+  residual=2e6;change="none";pm["cache"].delete("1");await track(ch,pm,r);
+  assert.deepEqual(sent.map(v=>[v.k,v.ref]),[["claim",null],["redeem",null]]);
+  assert.equal(ch.account(m).exposure,2e6);
+  residual=0;resolved=true;slot++;change="pool";await track(ch,pm,r);
+  assert.equal(sent.length,2);assert.equal(r.entries[0].status,"tracking");
+  change="none";await track(ch,pm,r);assert.deepEqual([sent.at(-1)?.k,sent.at(-1)?.ref],["claim",1]);
+  assert.equal(r.entries[0].status,"settled");await ch.drain();
+});
 test("closed ambiguous binary goes manual, exact final binary settles, claims residuals then winnings",async()=>{
   const c = config({}), ch = new Chain(c,Keypair.generate()), pm = new Polymarket(c);
   ch.ready=async()=>{};

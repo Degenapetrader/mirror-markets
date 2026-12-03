@@ -1,5 +1,6 @@
 import WebSocket from "ws";
 import type { Config } from "./config.ts";
+import { log } from "./chain.ts";
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected JSON object");
@@ -131,19 +132,19 @@ function record(previous:Book|undefined,source:"rest"|"ws",o:Observation):Book {
 }
 export function updateBooks(cache: Map<string,Book>, raw: unknown, subscribed?: Set<string>) {
   for (const event of Array.isArray(raw) ? raw : [raw]) {
-    const e=object(event);
-    if (e.event_type!=="book" && e.event_type!=="price_change") continue;
-    const time=bookTime(e.timestamp);
-    if (time>Date.now()+clockSkewMs) continue;
-    function update(id:unknown,o:Observation) {
-      const token=str(id);
-      if (!subscribed || subscribed.has(token)) cache.set(token,record(cache.get(token),"ws",o));
-    }
-    if (e.event_type==="book") update(e.asset_id,bookObservation(e));
-    else {
-      for (const row of list(e.price_changes).map(object))
-        update(row.asset_id,observation(time,level(row.best_bid),level(row.best_ask)));
-    }
+    try {
+      const e=object(event),kind=str(e.event_type);
+      if (kind!=="book" && kind!=="price_change") continue;
+      const time=bookTime(e.timestamp);
+      if (time>Date.now()+clockSkewMs) continue;
+      const updates:[string,Observation][]=kind==="book" ? [[str(e.asset_id),bookObservation(e)]] :
+        list(e.price_changes).map(item=>{
+          const row=object(item);
+          return [str(row.asset_id),observation(time,level(row.best_bid),level(row.best_ask))];
+        });
+      for (const [token,o] of updates)
+        if (!subscribed || subscribed.has(token)) cache.set(token,record(cache.get(token),"ws",o));
+    } catch { log("clob_ws_event_skipped",{reason:"Malformed market event"}); }
   }
 }
 
@@ -218,14 +219,15 @@ export class Polymarket {
       this.backoff = Math.min(this.c.loopSecs*1000, this.backoff*2);
     });
   }
-  subscribe(tokens: string[]) {
+  subscribe(tokens: string[], retired: Iterable<string> = this.tokens) {
     const next = new Set(tokens);
     for (const [operation, ids] of [["subscribe", tokens.filter(t => !this.tokens.has(t))],
       ["unsubscribe", [...this.tokens].filter(t => !next.has(t))]] as const) {
       if (ids.length && this.socket?.readyState === WebSocket.OPEN)
         this.socket.send(JSON.stringify({ operation, assets_ids: ids }));
     }
-    for (const token of this.cache.keys()) if (!next.has(token)) this.cache.delete(token);
+    // Opening plans use REST before joining the subscription set.
+    for (const token of retired) if (!next.has(token)) this.cache.delete(token);
     this.tokens = next;
     this.connect();
   }

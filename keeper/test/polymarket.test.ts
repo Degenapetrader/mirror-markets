@@ -134,6 +134,37 @@ test("PONG observes quiet WS books but cannot postpone or repeat the half-window
   await assert.rejects(pm.usable("101"),/next REST book check/); assert.equal(reads,2);
   t.mock.timers.tick(1); fail=false; assert.equal((await pm.usable("101")).mid,.60); assert.equal(reads,3);
 });
+test("subscription sync preserves REST observations and blocked timestamps for an opening token",async t=>{
+  const pm=new Polymarket(config({})),time=Number(book.timestamp);
+  t.mock.timers.enable({apis:["Date"],now:time});
+  pm.close();
+  let response=book;
+  t.mock.method(globalThis,"fetch",async()=>Response.json(response));
+  assert.equal((await pm.usable("101",true)).mid,.59);
+  pm.subscribe(["102"],[]);
+  assert.equal(pm.cached("101").mid,.59);assert.equal(pm["tokens"].has("101"),false);
+  response={...book,asks:[{price:".62",size:"1"}]};
+  await assert.rejects(pm.usable("101",true),/awaiting validation/);
+  pm.subscribe(["103"],["102"]);
+  await assert.rejects(pm.usable("101",true),/awaiting validation/);
+  response={...response,timestamp:time+1};
+  assert.equal((await pm.usable("101",true)).mid,.60);
+  pm.subscribe(["103"],["101"]); // Opening went manual before it ever subscribed.
+  assert.throws(()=>pm.cached("101"),/awaiting validation/);
+});
+test("a malformed WebSocket batch event is logged and skipped before applying later events",t=>{
+  const pm=new Polymarket(config({})),time=Number(book.timestamp);
+  t.mock.timers.enable({apis:["Date"],now:time});
+  t.mock.method(https,"request",()=>Object.assign(new EventEmitter(),{end(){}}));
+  const logs:string[]=[];t.mock.method(console,"log",(line:string)=>logs.push(line));
+  pm.subscribe(["101","102"]);
+  pm["socket"]!.emit("message",Buffer.from(JSON.stringify([book,
+    {event_type:"price_change",timestamp:time+1,price_changes:[
+      {asset_id:"101",best_bid:".49",best_ask:".51"},{best_bid:".20",best_ask:".21"}]},
+    {...book,asset_id:"102",timestamp:time+2}])),false);
+  assert.equal(pm.cached("101").time,time);assert.equal(pm.cached("102").time,time+2);
+  assert.deepEqual(logs.map(line=>JSON.parse(line).event),["clob_ws_event_skipped"]);
+});
 test("failed REST-only revalidation hides the quote and a racing WS frame needs a newer observation",async t=>{
   const pm=new Polymarket(config({}));pm.close();pm.subscribe(["101"]);
   const timestamp=Date.now();

@@ -70,7 +70,7 @@ interface Account { exposure: number; alignedSpend: number; confirmedSlot?: numb
   landedSignature?:string; // Older journals have no expiry for this signature.
   landedSignatures?:Record<string,number>; signingExpiry?:number;
   deposit_infeasible?:{price:number;outside:boolean} }
-type Journal = { wallet: string; program: string; accounts: Record<string,Account>; faucet?:{lastClaim:number;nextClaim:number} };
+type Journal = { wallet: string; program: string; accounts: Record<string,Account>; expiredThrough?:number; faucet?:{lastClaim:number;nextClaim:number} };
 interface SendOptions {
   finalCheck?:()=>undefined; // A Promise cannot satisfy the broadcast gate.
   keepCash?:number;
@@ -117,6 +117,7 @@ export class Chain {
   private state: Journal;
   private writes = Promise.resolve();
   private active=new Set<Promise<unknown>>();
+  private reconciliations=new Map<string,Promise<void>>();
   private solRequest=0;
   private solFailure=0;
   private solApplied=0;
@@ -171,8 +172,9 @@ export class Chain {
     this.writes = write.catch(()=>{});
     return write;
   }
-  private save(m: string, update: (current: Account | undefined)=>Account|Promise<Account>) {
-    return this.update(async s=>({...s,accounts:{...s.accounts,[m]:await update(s.accounts[m])}}));
+  private save(m: string, update: (current: Account | undefined)=>Account|Promise<Account>, expiredThrough?:number) {
+    return this.update(async s=>({...s,accounts:{...s.accounts,[m]:await update(s.accounts[m])},
+      ...(expiredThrough===undefined ? {} : {expiredThrough:Math.max(s.expiredThrough ?? 0,expiredThrough)})}));
   }
   private async recoverExposure(m:string) {
     if (this.state.accounts[m]) return;
@@ -210,7 +212,7 @@ export class Chain {
       if (a.pending !== p) return a;
       const {pending,failedSignature,...rest} = a; // Discard the legacy marker, which recorded processed errors.
       settled=pending;
-      const signingExpiry=Math.max(this.signingWindow(a),p.lastValidBlockHeight);
+      const signingExpiry=Math.max(this.signingWindow(a),p.lastValidBlockHeight,height ?? 0);
       const signatures=this.windowSignatures(a,signingExpiry);
       if (landed && p.lastValidBlockHeight===signingExpiry && signingExpiry>=this.finalizedHeight) signatures[p.signature]=signingExpiry;
       return {...rest,exposure: Math.max(0,a.exposure + (success ? p.cost : 0)),
@@ -218,7 +220,7 @@ export class Chain {
         ...(landed || a.landedSignatures ? {landedSignatures:signatures} : {}),
         ...(success && p.status ? {status:p.status} : {}),
         ...(slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
-    });
+    },height);
     if (settled && slot!==undefined) {
       if (expired) log("unobserved_confirmation",{m,signature:p.signature,reserved:success?p.cost:0});
       if (settled.fast) log("fast_trade",{m,signature:p.signature,...settled.fast,sentAt:settled.fast.sentAt ?? null,
@@ -244,15 +246,24 @@ export class Chain {
   }
   private async reconcile(m:string,recoverExposure:boolean) {
     if (this.sending.has(m)) throw new Error("Market transaction in flight");
-    if (recoverExposure) await this.recoverExposure(m);
+    if (recoverExposure && !this.state.accounts[m]) await this.recoverExposure(m);
     const p = this.state.accounts[m]?.pending;
     if (!p) return;
+    const active=this.reconciliations.get(p.signature);
+    if (active) return active;
+    const work=this.reconcilePending(m,p);
+    this.reconciliations.set(p.signature,work);
+    try { await work; } finally { this.reconciliations.delete(p.signature); }
+  }
+  private async reconcilePending(m:string,p:Pending) {
     const lookup = (searchTransactionHistory:boolean) => this.rpc.getSignatureStatuses([p.signature],{searchTransactionHistory});
     let s = (await lookup(false)).value[0];
+    let expiredThrough:number|undefined;
     if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) {
       const root = await this.rpc.getEpochInfo("finalized");
       if (root.blockHeight === undefined || root.blockHeight <= p.lastValidBlockHeight)
         throw new Error("Confirmation pending " + p.signature);
+      expiredThrough=root.blockHeight;
       const seen = await lookup(true).catch(error=>{
         if (!historyUnavailable(error)) throw error;
         return null;
@@ -264,7 +275,7 @@ export class Chain {
       }
     }
     if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) throw new Error("Confirmation pending " + p.signature);
-    await this.finish(m,p,!s.err,s.slot);
+    await this.finish(m,p,!s.err,s.slot,false,expiredThrough);
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options:SendOptions = {}) {
     if (this.stopping) throw new Error("Keeper stopping");
@@ -349,7 +360,8 @@ export class Chain {
         if (current !== original) throw new Error("Market journal changed during decision");
         if (cost>0 && cost+(options.keepCash ?? 0)>(options.fast ? options.fast.availableCash() : await this.freeCash()))
           throw new Error("Wallet cash exhausted");
-        if (b.lastValidBlockHeight<this.signingWindow(current ?? a) || b.lastValidBlockHeight<this.finalizedHeight)
+        if (b.lastValidBlockHeight<this.signingWindow(current ?? a) || b.lastValidBlockHeight<this.finalizedHeight ||
+            b.lastValidBlockHeight<=(this.state.expiredThrough ?? 0))
           throw new Error("Waiting for fresh signing blockhash");
         const reserved={...(current ?? a),pending,signingExpiry:b.lastValidBlockHeight};
         if (reserved.landedSignatures) reserved.landedSignatures=this.windowSignatures(reserved,reserved.signingExpiry);

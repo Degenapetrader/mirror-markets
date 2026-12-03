@@ -409,10 +409,15 @@ async function run() {
       for (const e of registry.entries) if (e.statusMemo) {
         try { await registry.flush(e.m); } catch (error) { log("status_pending",{m:e.m,reason:message(error)}); }
       }
-      const live = () => registry.entries.filter(e=>e.status==="tracking" || e.status==="aligning");
-      pm.subscribe(live().map(e=>e.pm.token));
+      const syncBooks = () => {
+        const opening=new Set(registry.entries.filter(e=>e.status==="opening").map(e=>e.pm.token));
+        const live=registry.entries.filter(e=>e.status==="tracking" || e.status==="aligning");
+        const retired=registry.entries.filter(e=>(e.status==="manual" || e.status==="settled") && !opening.has(e.pm.token));
+        pm.subscribe(live.map(e=>e.pm.token),retired.map(e=>e.pm.token));
+      };
+      syncBooks();
       try { await refreshMirrors(ch,pm,registry); } catch (e) { log("mirror_skip",{reason:message(e)}); }
-      pm.subscribe(live().map(e=>e.pm.token));
+      syncBooks();
       await track(ch,pm,registry,fast);
       if (!ch.stopping) try { await topUp(ch,pm,registry); } catch (error) { log("topup_skip",{reason:message(error)}); }
       if (!ch.stopping) await sleep(Math.max(0,c.loopSecs*1000-(Date.now()-start)),undefined,{signal:signal.signal})

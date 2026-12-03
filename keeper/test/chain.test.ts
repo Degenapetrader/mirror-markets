@@ -263,9 +263,60 @@ test("explicit history unavailability after finalized expiry consumes the reserv
   assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).pending,undefined);
   assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).alignedSpend,100);
   code=-32602;detail="Transaction history is not available on this node";
-  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:120},value:{blockhash:ch.client.marketPda(3).toBase58(),lastValidBlockHeight:101}});
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:120},value:{blockhash:ch.client.marketPda(3).toBase58(),lastValidBlockHeight:height+1}});
   await assert.rejects(ch.send({...buy,k:"redeem"},ixs,{cost:-50}),/timeout/);
-  height++;await ch.ready(buy.m);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).pending,undefined);
+  height=ch.account(buy.m).pending!.lastValidBlockHeight+1;
+  await ch.ready(buy.m);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).pending,undefined);
+});
+test("fast and slow callers share each pending signature lookup and its result",async t=>{
+  const {ch,buy,ixs}=await setup(t),hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
+  ch.rpc.sendRawTransaction=async()=>"sent";
+  await ch.refreshSol();
+  await ch.send(buy,ixs,{cost:100,fast:{hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100}});
+  const signature=ch.account(buy.m).pending!.signature;
+  for (const fail of [true,false]) {
+    let release!:()=>void,calls=0;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const error=new Error("status unavailable");
+    ch.rpc.getSignatureStatuses=async signatures=>{
+      assert.deepEqual(signatures,[signature]);calls++;await gate;
+      if (fail) throw error;
+      return {context:{slot:5},value:[{slot:5,confirmations:1,confirmationStatus:"confirmed",err:null}]};
+    };
+    const both=Promise.allSettled([ch.ready(buy.m),ch.ready(buy.m,true)]);
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(ch.reservedCash(),100);release();
+    const results=await both;
+    assert.deepEqual(results,fail ? Array(2).fill({status:"rejected",reason:error}) : Array(2).fill({status:"fulfilled",value:undefined}));
+    assert.equal(calls,1);assert.equal(ch.account(buy.m).exposure,fail ? 0 : 100);
+  }
+});
+test("restart rejects both signing paths through the finalized height that proved expiry",async t=>{
+  for (const found of [false,true]) {
+    const {ch,buy,ixs,key,file,c}=await setup(t);
+    ch.rpc.sendRawTransaction=async()=>{throw new Error("submission timeout");};
+    await assert.rejects(ch.send(buy,ixs,{cost:1}),/timeout/);
+    const height=ch.account(buy.m).pending!.lastValidBlockHeight+10;
+    ch.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:height,epoch:0,slotIndex:120,slotsInEpoch:200});
+    ch.rpc.getSignatureStatuses=async(_,opts)=>({context:{slot:120},value:[found && opts?.searchTransactionHistory ?
+      {slot:90,confirmations:null,confirmationStatus:"finalized",err:null} : null]});
+    await ch.ready(buy.m);
+    const resumed=new Chain(c,key,file);await resumed.load();resumed.rpc=ch.rpc;
+    assert.equal(resumed.account(buy.m).signingExpiry,height);
+    let sends=0,expiry=height-1;
+    resumed.rpc.sendRawTransaction=async()=>{sends++;return "sent";};
+    resumed.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:120},value:{blockhash:key.publicKey.toBase58(),lastValidBlockHeight:expiry}});
+    resumed.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[{slot:120,confirmations:1,confirmationStatus:"confirmed",err:null}]});
+    for (;expiry<=height;expiry++) {
+      const hash=await resumed.rpc.getLatestBlockhashAndContext("confirmed");
+      for (const fast of [undefined,{hash,timing:{triggerSlot:120,receivedAt:1,decidedAt:1},availableCash:()=>0}])
+        await assert.rejects(resumed.send({...buy,k:"claim"},[],{finalCheck:()=>{},fast}),/fresh signing blockhash/);
+      await assert.rejects(resumed.send({...buy,k:"create",m:ch.client.marketPda(2).toBase58()},[]),/fresh signing blockhash/);
+    }
+    assert.equal(sends,0);assert.equal(resumed.account(buy.m).pending,undefined);
+    await resumed.send({...buy,k:"claim"},[],{finalCheck:()=>{}});
+    assert.equal(sends,1);
+  }
 });
 test("swap signing and its persisted reservation use the final prepared amount and output floor",async t=>{
   const {ch,key,c,file,m,buy,ixs}=await setup(t);
@@ -390,7 +441,7 @@ test("expired ambiguous buys debit once the absence lookup covers the finalized 
   await assert.rejects(ch.ready(m.toBase58()),/pending/); assert.ok(ch.account(m.toBase58()).pending);
   ch.rpc.getSignatureStatuses = async()=>({context:{slot:120},value:[null]});
   await ch.ready(m.toBase58());
-  assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:120,signingExpiry:100});
+  assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:120,signingExpiry:110});
 });
 test("processed failure during reconciliation and a legacy failedSignature cannot waive the debit after restart",async t=>{
   const {ch,key,c,file,buy,ixs}=await setup(t);

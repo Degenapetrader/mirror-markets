@@ -26,7 +26,9 @@ A pm-AMM pool has no price anchor and no oracle:
 2. **Keep the price.** When someone trades a pool away from Polymarket's odds, the keeper trades it back:
    - it acts only when the gap beats the 2% fee;
    - it uses fee-free YES/NO swaps from its own inventory first;
-   - it stops just short of the reference, so it never crosses it.
+   - it stops just short of the reference, so it never crosses it;
+   - it reacts on push, not on a timer: it subscribes to each single-market pool, decides in milliseconds, and its
+     correction lands about one second after the trade (measured: 3 slots on devnet).
 3. **Keep groups whole.** pm-AMM groups must open at equal odds. The keeper opens them with a small pool, aligns each
    outcome to Polymarket, then adds liquidity, keeping the group at 100%.
 4. **Settle.** When Polymarket's result is final (UMA resolved), the keeper resolves the Solana market the same way.

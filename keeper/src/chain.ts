@@ -66,7 +66,7 @@ type PoolContext = {slot:number;generation:number;lostAtGeneration?:number;hash?
 export const poolHash=(data:Buffer|undefined)=>data ? createHash("sha256").update(data).digest("hex") : "absent";
 type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number; fast?:FastTiming;
   expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
-interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status;
+interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; failedSignature?:string; status?:Status;
   landedSignature?:string; // Older journals have no expiry for this signature.
   landedSignatures?:Record<string,number>; signingExpiry?:number;
   deposit_infeasible?:{price:number;outside:boolean} }
@@ -200,6 +200,10 @@ export class Chain {
     if (!flag.outside) await this.save(m,a=>({...a!,deposit_infeasible:{...flag,outside:true}}));
     return true;
   }
+  private async noteFailure(m:string,p:Pending) {
+    if (this.state.accounts[m]?.failedSignature!==p.signature)
+      await this.save(m,a=>a?.pending===p ? {...a,failedSignature:p.signature} : a!);
+  }
   private async finish(m: string, p: Pending, success: boolean, slot?: number,expired=false,height?:number) {
     let settled:Pending|undefined;
     const landed=!expired && slot!==undefined;
@@ -208,7 +212,8 @@ export class Chain {
     await this.save(m,a=>{
       if (!a) throw new Error("Missing pending account");
       if (a.pending !== p) return a;
-      const {pending,...rest} = a;
+      const {pending,failedSignature,...rest} = a;
+      if (expired && failedSignature===p.signature) success=false;
       settled=pending;
       const signingExpiry=Math.max(this.signingWindow(a),p.lastValidBlockHeight);
       const signatures=this.windowSignatures(a,signingExpiry);
@@ -220,6 +225,7 @@ export class Chain {
         ...(slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
     });
     if (settled && slot!==undefined) {
+      if (expired) log("unobserved_confirmation",{m,signature:p.signature,reserved:success?p.cost:0});
       if (settled.fast) log("fast_trade",{m,signature:p.signature,...settled.fast,sentAt:settled.fast.sentAt ?? null,
         landingSlot:expired ? null : slot,slotsToLand:expired ? null : slot-settled.fast.triggerSlot,
         outcome:expired ? "expired_or_unobserved" : success ? "confirmed" : "failed"});
@@ -249,6 +255,7 @@ export class Chain {
     const lookup = (searchTransactionHistory:boolean) => this.rpc.getSignatureStatuses([p.signature],{searchTransactionHistory});
     let s = (await lookup(false)).value[0];
     if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) {
+      if (s?.err) await this.noteFailure(m,p);
       const root = await this.rpc.getEpochInfo("finalized");
       if (root.blockHeight === undefined || root.blockHeight <= p.lastValidBlockHeight)
         throw new Error("Confirmation pending " + p.signature);
@@ -258,30 +265,14 @@ export class Chain {
       });
       s = seen?.value[0] ?? null;
       if (!s && (!seen || seen.context.slot >= root.absoluteSlot)) {
-        let pruned = seen===null;
-        if (seen) {
-          const [firstBlock,minimumSlot]=await Promise.all([this.rpc.getFirstAvailableBlock(),this.rpc.getMinimumLedgerSlot()]);
-          pruned = Math.max(firstBlock,minimumSlot) > p.slot;
-        }
-        // Pruned history cannot prove a buy was dropped. Retain its gross debit, never an uncertain credit.
-        let debit=pruned && p.cost>0;
-        let expected=p.expectedDeposit;
-        if (debit && !p.kind && !p.align) {
-          // Older journals lack an instruction kind. Only infer a deposit in a phase that permits no paid tracking buys.
-          const entry=(await readJson<Entry[]>(this.c.registry)).find(e=>e.m===m);
-          if (entry?.status==="opening") expected=p.cost;
-          if (entry?.status==="aligning") expected=this.c.openSeed+p.cost;
-        }
-        if (debit && expected !== undefined) {
-          const lp=await this.lp(new PublicKey(m),root.absoluteSlot);
-          debit=(lp?.collateralDeposited.toNumber() ?? 0)>=expected;
-        }
-        await this.finish(m,p,debit,root.absoluteSlot,true,root.blockHeight);
-        if (pruned) log("pruned_confirmation",{m,signature:p.signature,reserved:debit?p.cost:0});
+        await this.finish(m,p,p.cost>0,root.absoluteSlot,true,root.blockHeight);
         return;
       }
     }
-    if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) throw new Error("Confirmation pending " + p.signature);
+    if (!s || !["confirmed","finalized"].includes(s.confirmationStatus ?? "")) {
+      if (s?.err) await this.noteFailure(m,p);
+      throw new Error("Confirmation pending " + p.signature);
+    }
     await this.finish(m,p,!s.err,s.slot);
   }
   async send(memo: Action | StatusMemo, ixs: TransactionInstruction[], options:SendOptions = {}) {
@@ -414,6 +405,7 @@ export class Chain {
               if (!reply) break;
               const s = reply.value[0];
               if (s && ["confirmed","finalized"].includes(s.confirmationStatus ?? "")) { confirmed=s; break; }
+              if (s?.err) await this.noteFailure(m,pending);
             } catch (e) { log("confirmation_rpc_error",{signature,reason:providerReason(e,this.c.rpc)}); }
             try {
               const height = await Promise.race([timeout,this.rpc.getBlockHeight("confirmed")]);

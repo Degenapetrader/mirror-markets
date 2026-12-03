@@ -362,8 +362,8 @@ test("submission abort deadline is 20 seconds and the reservation survives the t
   await assert.rejects(ch.send(buy,ixs,{cost:100}),{message:"api.devnet.solana.com"});
   assert.ok(ch.account(buy.m).pending?.signature);
 });
-test("pruned initial and follow-up deposits debit only when their expected LP total exists",async t=>{
-  for (const previous of [0,5000]) for (const landed of [false,true]) {
+test("absent seed signatures debit the reservation even with covered history or a missing LP deposit",async t=>{
+  for (const previous of [0,5000]) {
     const {ch,m,buy,ixs}=await setup(t);
     ch.rpc.sendRawTransaction=async()=>{throw new Error("timeout");};
     await assert.rejects(ch.send({...buy,k:"deposit"},ixs,{cost:2000,expectedDeposit:previous+2000}),/timeout/);
@@ -372,14 +372,14 @@ test("pruned initial and follow-up deposits debit only when their expected LP to
       if (previous && opts?.searchTransactionHistory) throw Object.assign(new Error("history unavailable"),{code:-32011});
       return {context:{slot:120},value:[null]};
     };
-    ch.rpc.getFirstAvailableBlock=async()=>50;
+    ch.rpc.getFirstAvailableBlock=async()=>0;
     ch.rpc.getMinimumLedgerSlot=async()=>0;
-    ch.lp=async(_,slot)=>{assert.equal(slot,120);return {collateralDeposited:{toNumber:()=>previous+(landed?2000:0)}} as LpPositionAccount;};
-    await ch.ready(m.toBase58());
-    assert.equal(ch.account(buy.m).exposure,landed?2000:0);assert.equal(ch.account(buy.m).pending,undefined);
+    ch.lp=async()=>null;
+    await ch.ready(m.toBase58());await ch.ready(m.toBase58());
+    assert.equal(ch.account(buy.m).exposure,2000);assert.equal(ch.account(buy.m).pending,undefined);
   }
 });
-test("expired ambiguous buys retain their budget when the minimum ledger slot exceeds the signing slot",async t=>{
+test("expired ambiguous buys debit once the absence lookup covers the finalized context",async t=>{
   const {ch,m,buy,ixs} = await setup(t);
   ch.rpc.sendRawTransaction = async()=>{throw new Error("connection lost");};
   await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/connection lost/);
@@ -391,6 +391,40 @@ test("expired ambiguous buys retain their budget when the minimum ledger slot ex
   ch.rpc.getSignatureStatuses = async()=>({context:{slot:120},value:[null]});
   await ch.ready(m.toBase58());
   assert.deepEqual(ch.account(m.toBase58()),{exposure:100,alignedSpend:100,confirmedSlot:120,signingExpiry:100});
+});
+test("an observed failure exempts only that signature from an absent-signature debit after restart",async t=>{
+  const {ch,key,c,file,buy,ixs}=await setup(t);
+  ch.rpc.sendRawTransaction=async()=>{throw new Error("connection lost");};
+  await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/connection lost/);
+  const exact=ch.account(buy.m).pending!.signature;
+  ch.rpc.getSignatureStatuses=async signatures=>{
+    assert.deepEqual(signatures,[exact]);
+    return {context:{slot:80},value:[{slot:80,err:{InstructionError:[0,{Custom:1}]},confirmationStatus:"processed",confirmations:0}]};
+  };
+  ch.rpc.getEpochInfo=async()=>({absoluteSlot:80,blockHeight:80,epoch:0,slotIndex:80,slotsInEpoch:200});
+  await assert.rejects(ch.ready(buy.m),/pending/);assert.equal(ch.reservedCash(),100);
+  const restored=new Chain(c,key,file);await restored.load();
+  restored.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[null]});
+  restored.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
+  await restored.ready(buy.m);assert.equal(restored.account(buy.m).exposure,0);assert.equal(restored.reservedCash(),0);
+  await ch.load();ch.rpc.getEpochInfo=restored.rpc.getEpochInfo;ch.rpc.getSignatureStatuses=restored.rpc.getSignatureStatuses;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:120},value:{blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:109}});
+  await assert.rejects(ch.send(buy,ixs,{cost:100,align:100}),/connection lost/);
+  assert.notEqual(ch.account(buy.m).pending!.signature,exact);
+  await ch.ready(buy.m);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).alignedSpend,100);
+});
+test("a failure seen by the send poll survives until expired-signature accounting",async t=>{
+  const {ch,buy,ixs}=await setup(t);
+  ch.rpc.sendRawTransaction=async()=>"sent";
+  ch.rpc.getBlockHeight=async()=>101;
+  ch.rpc.getSignatureStatuses=async signatures=>{
+    assert.deepEqual(signatures,[ch.account(buy.m).pending!.signature]);
+    return {context:{slot:100},value:[{slot:98,err:"AccountInUse",confirmationStatus:"processed",confirmations:0}]};
+  };
+  await assert.rejects(ch.send(buy,ixs,{cost:100}),/pending/);assert.equal(ch.reservedCash(),100);
+  ch.rpc.getSignatureStatuses=async()=>({context:{slot:120},value:[null]});
+  ch.rpc.getEpochInfo=async()=>({absoluteSlot:120,blockHeight:110,epoch:0,slotIndex:120,slotsInEpoch:200});
+  await ch.ready(buy.m);assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).exposure,0);
 });
 test("confirmation backs off on 429, credits once and pins balance reads to confirmation",async t=>{
   const {ch,m,buy,ixs}=await setup(t); let polls=0;
@@ -444,7 +478,7 @@ test("expired polling leaves pending; independent concurrent journal writes surv
     return {context:{slot:901},value:[null]};
   };
   await restored.ready(buy.m); assert.equal(restored.account(buy.m).pending,undefined);
-  assert.deepEqual(lookups,[false,true]);assert.equal(restored.account(buy.m).exposure,0);
+  assert.deepEqual(lookups,[false,true]);assert.equal(restored.account(buy.m).exposure,100);
   restored.rpc.getSignatureStatuses=async(_,opts)=>({context:{slot:901},value:[{
     slot:75,confirmations:1,err:null,confirmationStatus:opts?.searchTransactionHistory ? "confirmed" : "processed"}]});
   await restored.ready(second.m);assert.equal(restored.account(second.m).confirmedSlot,75);

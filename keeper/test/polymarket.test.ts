@@ -104,6 +104,7 @@ test("REST observes a quiet 1,037-second-old book now and respects ordering, ske
   timestamp=String(Date.now()+5001); await assert.rejects(pm.usable("101"),/future/);
   pm.close(); // Exercise subscriptions without opening a network connection.
   pm.subscribe(["101"]);
+  t.mock.timers.tick(5001);
   timestamp=String(Date.now()); await pm.usable("101");
   timestamp=String(Number(timestamp)-1); await assert.rejects(pm.usable("101"),/predates/);
   pm.subscribe([]); assert.equal((await pm.usable("101")).mid,.59);
@@ -133,7 +134,7 @@ test("PONG observes quiet WS books but cannot postpone or repeat the half-window
   await assert.rejects(pm.usable("101"),/next REST book check/); assert.equal(reads,2);
   t.mock.timers.tick(1); fail=false; assert.equal((await pm.usable("101")).mid,.60); assert.equal(reads,3);
 });
-test("failed REST-only revalidation invalidates cached odds and preserves a concurrent WS update",async t=>{
+test("failed REST-only revalidation hides the quote and a racing WS frame needs a newer observation",async t=>{
   const pm=new Polymarket(config({}));pm.close();pm.subscribe(["101"]);
   const timestamp=Date.now();
   let response=Response.json({...book,timestamp});
@@ -152,11 +153,14 @@ test("failed REST-only revalidation invalidates cached odds and preserves a conc
   const checking=pm.usable("101");
   assert.throws(()=>pm.cached("101"),/awaiting validation/);
   updateBooks(pm["cache"],{...book,timestamp:timestamp+1,asks:[{price:".62",size:"1"}]});
-  assert.equal(pm.cached("101").mid,.60);
+  assert.throws(()=>pm.cached("101"),/awaiting validation/);
   reply(new Response(null,{status:503}));await assert.rejects(checking);
+  updateBooks(pm["cache"],{...book,timestamp:timestamp+1,asks:[{price:".62",size:"1"}]});
+  assert.throws(()=>pm.cached("101"),/awaiting validation/);
+  updateBooks(pm["cache"],{...book,timestamp:timestamp+2,asks:[{price:".62",size:"1"}]});
   assert.equal(pm.cached("101").mid,.60);
 });
-test("an equal-timestamp REST reply preserves an agreeing WS book or a later invalidation",async t=>{
+test("a REST request predating a WS frame cannot validate the frame at its timestamp",async t=>{
   const pm=new Polymarket(config({})), timestamp=Date.now();pm.close();pm.subscribe(["101"]);
   let complete!:(response:Response)=>void;
   t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{complete=resolve;}));
@@ -164,13 +168,9 @@ test("an equal-timestamp REST reply preserves an agreeing WS book or a later inv
     const pending=pm.usable("101");
     updateBooks(pm["cache"],{...book,timestamp,asks:invalid ? [] : book.asks});
     complete(Response.json({...book,timestamp}));
-    if (invalid) {
-      await assert.rejects(pending,/invalidation/);
-      assert.throws(()=>pm.cached("101"),/awaiting validation/);
-    } else {
-      assert.equal((await pending).mid,.59);assert.equal(pm.cached("101").mid,.59);
-    }
+    await assert.rejects(pending);assert.throws(()=>pm.cached("101"),/awaiting validation/);
   }
+  updateBooks(pm["cache"],{...book,timestamp:timestamp+1});assert.equal(pm.cached("101").mid,.59);
 });
 test("same-timestamp REST and WS conflicts hide the quote in either arrival order",async t=>{
   t.mock.timers.enable({apis:["Date"],now:Number(book.timestamp)});
@@ -198,8 +198,10 @@ test("same-timestamp REST and WS conflicts hide the quote in either arrival orde
     assert.throws(()=>pm.cached("101"),/awaiting validation/);
     updateBooks(pm["cache"],ws);assert.throws(()=>pm.cached("101"),/awaiting validation/);
     if (order==="REST first") {
-      const corroborated=pm.usable("101");reply(Response.json(ws));await corroborated;
-    } else updateBooks(pm["cache"],{...ws,timestamp:timestamp+1});
+      const corroborated=pm.usable("101");reply(Response.json(ws));await assert.rejects(corroborated);
+    }
+    updateBooks(pm["cache"],ws);assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    updateBooks(pm["cache"],{...ws,timestamp:timestamp+1});
     assert.equal(pm.cached("101").ask,.61);
   }
 });
@@ -214,10 +216,11 @@ test("an identical WS replay cannot validate a book during its REST check",async
     else {const initial=pm.usable("101");reply(Response.json(book));await initial;}
     const pending=pm.usable("101");
     updateBooks(pm["cache"],book);assert.throws(()=>pm.cached("101"),/awaiting validation/);
-    reply(Response.json(book));assert.equal((await pending).mid,.59);assert.equal(pm.cached("101").mid,.59);
+    reply(Response.json(book));await assert.rejects(pending);assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    updateBooks(pm["cache"],{...book,timestamp:timestamp+1});assert.equal(pm.cached("101").mid,.59);
   }
 });
-test("one-sided evidence at a tied timestamp needs two agreeing feeds or a newer valid book",async t=>{
+test("one-sided evidence at a tied timestamp blocks even two agreeing feeds until a newer valid book",async t=>{
   const c=config({}),time=Number(book.timestamp);
   t.mock.timers.enable({apis:["Date"],now:time});
   let reply!:(response:Response)=>void;
@@ -236,9 +239,9 @@ test("one-sided evidence at a tied timestamp needs two agreeing feeds or a newer
     if (invalidSource==="WS") updateBooks(pm["cache"],book);
     else {
       t.mock.timers.tick(c.staleSecs*500);
-      const rest=pm.usable("101");reply(Response.json(book));await rest;
+      const rest=pm.usable("101");reply(Response.json(book));await assert.rejects(rest);
     }
-    assert.equal(pm.cached("101").mid,.59);
+    assert.throws(()=>pm.cached("101"),/awaiting validation/);
     updateBooks(pm["cache"],{...book,timestamp:time+1,asks:[]});
     updateBooks(pm["cache"],{...book,timestamp:time+1});
     assert.throws(()=>pm.cached("101"),/awaiting validation/);
@@ -248,6 +251,43 @@ test("one-sided evidence at a tied timestamp needs two agreeing feeds or a newer
   const older=pm.usable("101"),finishOlder=reply,newer=pm.usable("101");
   updateBooks(pm["cache"],book);reply(Response.json({...book,asks:[]}));
   await assert.rejects(newer);
-  finishOlder(Response.json(book));await assert.rejects(older,/invalidation/);
+  finishOlder(Response.json(book));await assert.rejects(older);
   assert.throws(()=>pm.cached("101"),/awaiting validation/);
+});
+test("locked and crossed books from either feed block tied replays, including late REST replies",async t=>{
+  const c=config({}),time=Number(book.timestamp);
+  t.mock.timers.enable({apis:["Date"],now:time});
+  let reply!:(r:Response)=>void;
+  t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{reply=resolve;}));
+  for (const feed of ["WS","REST"]) for (const bid of [".60",".61"]) {
+    const pm=new Polymarket(c);pm.close();pm.subscribe(["101"]);
+    const crossed={...book,bids:[{price:bid,size:"1"}]};
+    assert.throws(()=>parseBook(crossed));
+    const pending=pm.usable("101");
+    updateBooks(pm["cache"],feed==="WS" ? crossed : book);
+    reply(Response.json(feed==="REST" ? crossed : book));await assert.rejects(pending);
+    updateBooks(pm["cache"],book);assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    t.mock.timers.tick(c.staleSecs*500);
+    const retry=pm.usable("101");reply(Response.json(book));await assert.rejects(retry);
+    const fresh=pm.usable("101");reply(Response.json({...book,timestamp:time+1}));assert.equal((await fresh).mid,.59);
+  }
+});
+test("a one-sided or crossed observation poisons its timestamp without an in-flight REST request",async t=>{
+  const time=Number(book.timestamp);
+  t.mock.timers.enable({apis:["Date"],now:time});
+  let response=book;
+  t.mock.method(globalThis,"fetch",async()=>Response.json(response));
+  for (const feed of ["rest","ws"] as const) for (const [bid,ask] of [[null,.60],[.60,.60],[.61,.60]]) {
+    const pm=new Polymarket(config({}));pm.close();pm.subscribe(["101"]);
+    const bad={...book,bids:bid===null ? [] : [{price:bid,size:1}]};
+    if (feed==="rest") {response=bad;await assert.rejects(pm.usable("101"));}
+    else updateBooks(pm["cache"],bad);
+    const observed=pm["cache"].get("101")![feed]!;
+    assert.deepEqual([observed.time,observed.bid,observed.ask],[time,bid,ask]);
+    updateBooks(pm["cache"],book);response=book;await assert.rejects(pm.usable("101"));
+    assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    response={...book,timestamp:time+1};await pm.usable("101");
+    assert.equal(pm.cached("101").time,time+1);
+    assert.equal(pm["cache"].get("101")!.ws!.time,time);
+  }
 });

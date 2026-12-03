@@ -95,6 +95,7 @@ export class Chain {
   onFinished?:(m:string,slot:number,landed:boolean)=>void;
   onBalances?:(m:string,b:{yes:number;no:number;usdc:number},minSlot:number)=>void;
   onMarket?:(m:string,pool:MarketAccount,slot:number)=>void;
+  readonly marketSlots=new WeakMap<MarketAccount,number>();
   private key: Keypair;
   private file: string;
   private state: Journal;
@@ -186,7 +187,7 @@ export class Chain {
   private async finish(m: string, p: Pending, success: boolean, slot?: number,expired=false,height?:number) {
     let settled:Pending|undefined;
     const landed=!expired && slot!==undefined;
-    if (landed && this.state.accounts[m]?.landedSignatures) height=await this.rpc.getBlockHeight("finalized");
+    const prune=landed && !!this.state.accounts[m]?.landedSignatures;
     await this.save(m,a=>{
       if (!a) throw new Error("Missing pending account");
       if (a.pending?.signature !== p.signature) return a;
@@ -205,6 +206,11 @@ export class Chain {
         landingSlot:expired ? null : slot,slotsToLand:expired ? null : slot-settled.fast.triggerSlot,
         outcome:expired ? "expired_or_unobserved" : success ? "confirmed" : "failed"});
       this.onFinished?.(m,slot,!expired);
+      if (prune) void this.watch(this.rpc.getBlockHeight("finalized").then(async finalized=>{
+        if (Object.values(this.account(m).landedSignatures ?? {}).some(end=>end<finalized))
+          await this.save(m,current=>({...current!,landedSignatures:Object.fromEntries(
+            Object.entries(current!.landedSignatures ?? {}).filter(([,end])=>end>=finalized))}));
+      }).catch(error=>log("signature_prune_deferred",{m,reason:message(error)})));
     }
   }
   // Reconcile before reading positions or making a new decision, including after a crash.
@@ -331,6 +337,9 @@ export class Chain {
           throw new Error("Trade decision expired before submission");
       } catch (e) {
         await this.finish(m,pending,false); // The signed bytes have never been submitted.
+        if (!attempt && !options.fast && options.prepareSwap && message(e)==="Contributing book changed before submission") {
+          original=this.state.accounts[m];previous="";continue;
+        }
         throw e;
       }
       if (options.fast) {
@@ -412,7 +421,10 @@ export class Chain {
       slot ? await this.pinned<MarketAccount>("market",key,slot) : await this.client.fetchMarket(key);
     if (a && (!a.authority.equals(this.signer) || !a.collateralMint.equals(this.client.collateralMint)))
       throw new Error("Market authority or collateral mismatch");
-    if (a && reply) this.onMarket?.(key.toBase58(),a,reply.context.slot);
+    if (a && reply) {
+      this.marketSlots.set(a,reply.context.slot);
+      this.onMarket?.(key.toBase58(),a,reply.context.slot);
+    }
     return a;
   }
   async fundingSnapshot(keys:PublicKey[],destination:PublicKey) {

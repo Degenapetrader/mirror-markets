@@ -34,11 +34,16 @@ export class FastPath {
     const ch=this.ch;
     if (!ch.c.wsAllowed) {log("fast_disabled",{host:new URL(ch.c.ws).host});return;}
     if (!ch.devnetVerified) throw new Error("Push feed requires verified devnet genesis");
+    this.pm.onSource=(slug,source)=>{
+      for (const e of this.registry.entries) if ((e.pm.slug===slug || e.pm.cond===source?.cond) &&
+          (!source || source.closed || source.slug!==e.pm.slug || source.token!==e.pm.token || source.cond!==e.pm.cond))
+        this.source(e.m,false);
+    };
     ch.onBalances=(m,b,slot)=>{
       const at=Date.now(), track=this.tracked.get(m);
       if (track && slot>=(track.inventory?.slot ?? 0)) track.inventory={yes:b.yes,no:b.no,at,slot};
       if (slot>=(this.cash?.slot ?? 0)) this.cash={usdc:b.usdc,at,slot};
-      if (ch.solSlot>=ch.walletSlot()) this.resume(m);
+      if (ch.solSlot>=ch.walletSlot()) for (const id of this.tracked.keys()) this.resume(id);
     };
     ch.onUnlock=m=>{
       if (ch.fastPending().includes(m)) this.reconcile(m);
@@ -55,7 +60,9 @@ export class FastPath {
         if (t.latest && t.latest.slot<=t.eligibleAfter) {t.latest=undefined;t.queued=false;}
       }
       if (t?.latest) t.queued=true;
-      void Promise.all([ch.balances(new PublicKey(m),slot),ch.refreshSol()]).then(()=>this.resume(m))
+      void Promise.all([ch.balances(new PublicKey(m),slot),ch.refreshSol()]).then(()=>{
+        for (const id of this.tracked.keys()) this.resume(id);
+      })
         .catch(e=>this.skip(m,message(e)));
     };
     this.registry.onChange=()=>this.sync();
@@ -89,6 +96,19 @@ export class FastPath {
   source(m:string,open:boolean) {
     const t=this.tracked.get(m);
     if (t) t.openAt=open ? Date.now() : undefined;
+  }
+  checkHttpSlot(m:string,slot:number|undefined) {
+    if ((this.tracked.get(m)?.slot ?? -1)>(slot ?? -1)) throw new Error("Confirmed notice supersedes HTTP pool");
+  }
+  private newestPool(m:string) {
+    const t=this.tracked.get(m),slow=t?.slowPool,push=t?.latest;
+    return slow && slow.slot>(push?.slot ?? -1) ? slow : push;
+  }
+  checkSiblingPrice(m:string,pool:MarketAccount,slot:number) {
+    const latest=this.newestPool(m),at=Math.floor(Date.now()/1000);
+    if ((this.tracked.get(m)?.slot ?? -1)>(latest?.slot ?? slot) || (latest && latest.slot>slot &&
+        (latest.pool.resolved || marketState(latest.pool,at).price!==marketState(pool,at).price)))
+      throw new Error("Contributing group pool changed before submission");
   }
   private skip(m:string,reason:string) {
     const t=this.tracked.get(m), at=Date.now();
@@ -208,16 +228,14 @@ export class FastPath {
       const legs=e.g ? this.registry.entries.filter(l=>l.g===e.g) : [e];
       const books=legs.map(l=>this.pm.cached(l.pm.token)), index=legs.indexOf(e);
       const sum=books.reduce((s,b)=>s+b.mid,0),raw=books[index].mid,target=e.g ? raw/sum : raw;
-      const snapshots=e.g ? legs.map(l=>{
-        const sibling=this.tracked.get(l.m),slow=sibling?.slowPool,push=sibling?.latest;
-        return slow && slow.slot>(push?.slot ?? -1) ? slow : push;
-      }) : undefined;
+      const snapshots=e.g ? legs.map(l=>this.newestPool(l.m)) : undefined;
       const check=()=>{
         if (t.latest!==n || this.socket?.readyState!==WebSocket.OPEN || ch.stopping ||
             n.slot<=t.eligibleAfter || n.slot<(t.slowPool?.slot ?? -1) || Date.now()-hash.at>4000)
           throw new Error("Push snapshot superseded or expired");
         for (const [i,l] of legs.entries()) {
           if (snapshots && (!snapshots[i] || snapshots[i].slot<ch.confirmationSlot(l.m))) throw new Error("Group pool awaiting refresh");
+          if (snapshots && l.m!==m) this.checkSiblingPrice(l.m,snapshots[i]!.pool,snapshots[i]!.slot);
           const at=this.tracked.get(l.m)?.openAt, current=this.pm.cached(l.pm.token);
           if (!at || Date.now()-at>c.staleSecs*1000 || l.status!=="tracking" || l.statusMemo ||
               !this.registry.entries.some(r=>r.m===l.m && r.status==="tracking" && !r.statusMemo)) throw new Error("Market source awaiting validation");
@@ -227,6 +245,8 @@ export class FastPath {
       check();
       const {trade,reason}=sizeTrade(n.pool,target,{yes:inv.yes,no:inv.no,usdc:this.availableCash(),exposure:budget.exposure},c,Math.floor(Date.now()/1000));
       if (!trade) {
+        if (reason==="inventory or cap exhausted" && budget.exposure<c.maxExposure &&
+            ((this.cash?.slot ?? -1)<ch.walletSlot() || ch.solSlot<ch.walletSlot())) t.queued=true;
         this.skip(m,reason);return;
       }
       const decidedAt=Date.now();
@@ -248,15 +268,23 @@ export class FastPath {
             direction:trade.direction,amountIn:trade.amountIn,minOutput:trade.minOutput});
           check();
           return {memo,ixs:[...t.atas,ix],cost,align:0,validUntil:Math.min(n.pool.endTs.toNumber()*1000,...books.map(b=>b.observedAt+c.staleSecs*1000))};
-        },beforeSubmit:async()=>{check();if (cost && (!ch.canSpend || ch.solSlot<ch.walletSlot() ||
-          Date.now()-ch.solAt>c.staleSecs*1000)) throw new Error("SOL balance awaiting refresh");}});
+        },beforeSubmit:async()=>{
+          check();
+          if (cost && (this.cash?.slot ?? -1)<ch.walletSlot()) throw new Error("Wallet cash awaiting refresh");
+          if (cost && (!ch.canSpend || ch.solSlot<ch.walletSlot() || Date.now()-ch.solAt>c.staleSecs*1000))
+            throw new Error("SOL balance awaiting refresh");
+        }});
     } catch (error) {
-      if (message(error)==="Waiting for fresh signing blockhash") t.queued=true;
+      const reason=message(error);
+      if (reason==="Waiting for fresh signing blockhash" || reason==="Contributing book changed before submission" ||
+          ((reason==="Wallet cash exhausted" || reason==="Wallet cash awaiting refresh" || reason==="SOL balance awaiting refresh") &&
+            ((this.cash?.slot ?? -1)<ch.walletSlot() || ch.solSlot<ch.walletSlot()))) t.queued=true;
       this.skip(m,message(error));
     }
   }
   close() {
     clearInterval(this.timer);this.disconnect();
+    this.pm.onSource=undefined;
     this.registry.onChange=undefined;this.ch.onUnlock=undefined;this.ch.onFinished=undefined;this.ch.onBalances=undefined;this.ch.onMarket=undefined;
   }
 }

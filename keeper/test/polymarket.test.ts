@@ -150,3 +150,19 @@ test("failed REST-only revalidation invalidates cached odds and preserves a conc
   reply(new Response(null,{status:503}));await assert.rejects(checking);
   assert.equal(pm.cached("101").mid,.60);
 });
+test("an equal-timestamp REST reply preserves a later WS book or invalidation",async t=>{
+  const pm=new Polymarket(config({})), timestamp=Date.now();pm.close();pm.subscribe(["101"]);
+  let complete!:(response:Response)=>void;
+  t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{complete=resolve;}));
+  for (const invalid of [true,false]) {
+    const pending=pm.usable("101");
+    updateBooks(pm["cache"],{...book,timestamp,asks:invalid ? [] : [{price:".62",size:"1"}]});
+    complete(Response.json({...book,timestamp}));
+    if (invalid) {
+      await assert.rejects(pending,/invalidation/);
+      assert.throws(()=>pm.cached("101"),/awaiting validation/);
+    } else {
+      assert.equal((await pending).mid,.60);assert.equal(pm.cached("101").mid,.60);
+    }
+  }
+});

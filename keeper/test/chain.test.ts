@@ -70,7 +70,7 @@ test("push copies use identical signed bytes, drop wrong-genesis endpoints and i
   await ch.ready(m.toBase58());assert.equal(ch.account(buy.m).exposure,100);
   await ch.send(buy,ixs,{cost:100});assert.deepEqual(extras,[valid]);
 });
-test("buy, claim, identical buy stays deduplicated across paths and restart until blockhash expiry",async t=>{
+test("buy, claim, identical buy stays deduplicated across paths and restart even if pruning stalls or fails",{timeout:5000},async t=>{
   for (const firstFast of [true,false]) {
     const {ch,buy,ixs}=await setup(t),hash=await ch.rpc.getLatestBlockhashAndContext("confirmed");
     let reads:unknown, sends=0,height=hash.value.lastValidBlockHeight;
@@ -81,13 +81,18 @@ test("buy, claim, identical buy stays deduplicated across paths and restart unti
     const fast={hash,timing:{triggerSlot:1,receivedAt:1,decidedAt:1},availableCash:()=>100};
     await ch.send(buy,ixs,{cost:100,fast:firstFast?fast:undefined});await ch.ready(buy.m);
     const first=Object.keys(ch.account(buy.m).landedSignatures!)[0];
-    await ch.send({...buy,k:"claim"},[]);await ch.load();
+    let failHeight!:(error:Error)=>void;
+    ch.rpc.getBlockHeight=()=>new Promise((_,reject)=>{failHeight=reject;});
+    await ch.send({...buy,k:"claim"},[],{cost:-1});
+    assert.equal(ch.account(buy.m).exposure,99);assert.equal(ch.account(buy.m).pending,undefined);assert.equal(ch.account(buy.m).confirmedSlot,40);
+    failHeight(new Error("finalized height unavailable"));await ch.load();
     assert.equal(Object.keys(ch.account(buy.m).landedSignatures!).length,2);
     await assert.rejects(ch.send(buy,ixs,{cost:100,fast:firstFast?undefined:fast}),/fresh signing blockhash/);
     if (firstFast) assert.deepEqual(reads,{commitment:"confirmed",minContextSlot:40});
-    assert.equal(sends,2);assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).pending,undefined);
+    assert.equal(sends,2);assert.equal(ch.account(buy.m).exposure,99);assert.equal(ch.account(buy.m).pending,undefined);
     height++;hash.value={blockhash:Keypair.generate().publicKey.toBase58(),lastValidBlockHeight:height+100};
-    await ch.send(buy,ixs,{cost:100});assert.equal(ch.account(buy.m).landedSignatures![first],undefined);
+    ch.rpc.getBlockHeight=async()=>height;
+    await ch.send(buy,ixs,{cost:100});await ch.drain();assert.equal(ch.account(buy.m).landedSignatures![first],undefined);
     assert.equal(Object.keys(ch.account(buy.m).landedSignatures!).length,1);
   }
 });

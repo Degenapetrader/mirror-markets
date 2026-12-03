@@ -97,10 +97,9 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     const key=new PublicKey(e.m);
     const preview=await sized(e,m,price.mid,aligning,correction,sum);
     if (!preview.trade) { log("skip",{m:e.m,reason:preview.reason,ref:price.mid,pool:marketState(m).price}); return false; }
-    let checkSlots:(()=>void)|undefined;
+    let beforeSubmit:()=>Promise<void>;
     const prepareSwap=async()=>{
       const group=await groupRef?.();
-      checkSlots=group?.checkSlots;
       const latest=group?.price ?? await pm.usable(e.pm.token);
       const current=group?.market ?? await ch.market(key);
       if (!current) throw new Error("Market missing before swap");
@@ -116,14 +115,19 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       if (group) why+=", raw ref sum "+group.rawSum.toFixed(4)+", normalized sum 1.0000, normalized target "+latest.mid.toFixed(4);
       const ix=await client.ix.swap({signer,market:key,creatorAuthority:signer,direction:t.direction,
         amountIn:t.amountIn,minOutput:t.minOutput});
-      if (group) await group.recheck(); else await revalidate([e],[latest]);
+      const slot=ch.marketSlots.get(current);
+      beforeSubmit=async()=>{
+        if (group) await group.recheck(); else await revalidate([e],[latest]);
+        group?.checkSlots();fast?.checkHttpSlot(e.m,slot);
+      };
+      await beforeSubmit();
       log("swap_quote",{m:e.m,direction:t.direction,amountIn:t.amountIn,minOutput:t.minOutput});
       return {memo:action("trade",e.m,why,group?.rawRef ?? latest.mid,t.pool,t.quote.priceAfter),ixs:[...ch.atas(key,true),ix],
         cost:t.free ? 0 : t.amountIn,align:aligning && !t.free ? t.amountIn : 0,
         validUntil:Math.min(current.endTs.toNumber()*1000,(group?.oldest ?? latest.observedAt)+c.staleSecs*1000)};
     };
     await ch.send(action("trade",e.m,preview.reason,price.mid,preview.trade.pool,preview.trade.quote.priceAfter),[],{prepareSwap,
-      beforeSubmit:groupRef ? async()=>{checkSlots?.();} : undefined});
+      beforeSubmit:()=>beforeSubmit()});
     return true;
   }
   async function manual(entries: Entry[], why: string) {
@@ -251,6 +255,8 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       if (total===undefined) throw new Error("Group pool awaiting refresh");
       const checkSlots=()=>{
         if (legs.some((leg,j)=>slots[j]<ch.confirmationSlot(leg.m))) throw new Error("Group pool awaiting refresh");
+        for (const [j,leg] of legs.entries()) if (j!==i)
+          fast?.checkSiblingPrice(leg.m,markets[j]!,ch.marketSlots.get(markets[j]!) ?? slots[j]);
       };
       await verify?.(latest);checkSlots();
       return {price:latest.targets[i],rawRef:latest.raw[i].mid,rawSum:latest.rawSum,oldest:Math.min(...latest.raw.map(p=>p.observedAt)),

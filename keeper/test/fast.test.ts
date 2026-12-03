@@ -14,6 +14,7 @@ import { FastPath } from "../src/fast.ts";
 import { Polymarket,updateBooks,parseMarket } from "../src/polymarket.ts";
 import { Registry } from "../src/registry.ts";
 import { track } from "../src/main.ts";
+import { topUp } from "../src/cash.ts";
 import { action } from "../src/memo.ts";
 import { sizeTrade } from "../src/sizing.ts";
 const {bn}:typeof import("@pm-amm/sdk")=createRequire(import.meta.url)("@pm-amm/sdk");
@@ -107,6 +108,19 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);ch.onBalances!(m,{yes:1,no:1,usdc:0},9);
   assert.equal(feed["tracked"].get(m)!.inventory!.yes,0);assert.equal(feed["cash"]!.usdc,25e6);
   const sends:Transaction[]=[];
+  if (!g) {
+    const longPool={...pool,endTs:bn(now+86400)};
+    const reads=[t.mock.method(ch,"freeCash",async()=>c.reserve+c.topupChunk),t.mock.method(ch,"market",async()=>longPool),
+      t.mock.method(ch,"lp",async()=>null),t.mock.method(ch,"fundingSnapshot",async()=>({markets:[longPool],lp:null}))];
+    let closed=true;
+    const fetch=t.mock.method(globalThis,"fetch",async()=>Response.json({slug:"fixture",question:"Fixture?",
+      conditionId:closed?"cond":"wrong",outcomes:["Yes","No"],clobTokenIds:[token,"102"],closed,endDate:new Date((now+86400)*1000)}));
+    for (closed of [true,false]) {
+      feed.source(m,true);await topUp(ch,pm,r);
+      assert.equal(feed["tracked"].get(m)!.openAt,undefined);
+    }
+    fetch.mock.restore();for (const read of reads) read.mock.restore();feed.source(m,true);
+  }
   let release!:()=>void;
   const submitted=new Promise<void>(resolve=>{release=resolve;});
   ch.rpc.sendRawTransaction=async(bytes,options)=>{
@@ -120,15 +134,36 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     }
     return pending.signature;
   };
+  if (g) {
+    const send=ch.send.bind(ch);
+    let checked=0;
+    let change=()=>ch.onMarket!(sibling,{...pool,reserveNo:fixed(20e6)},100);
+    ch.send=(memo,ixs,opts)=>send(memo,ixs,{...opts,beforeSubmit:async()=>{
+      assert.ok(ch.account(m).pending);checked++;change();await opts?.beforeSubmit?.();
+    }});
+    notice(94);await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
+    ch.onMarket!(sibling,pool,101);
+    change=()=>book(.45,"103");notice(95);await until(()=>!ch.sending.has(m));
+    assert.equal(checked,2);assert.equal(sends.length,0);assert.equal(ch.account(m).pending,undefined);assert.equal(feed["tracked"].get(m)!.queued,true);
+    ch.send=send;book(.4,"103");
+  }
   notice(98);notice(98,otherData);notice(98);
   await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
   if (g) {
     const confirmation=ch.confirmationSlot.bind(ch);
-    ch.confirmationSlot=(...markets)=>markets.includes(sibling)?100:confirmation(...markets);
+    ch.confirmationSlot=(...markets)=>markets.includes(sibling)?102:confirmation(...markets);
     notice(99);await sleep(5);assert.equal(sends.length,0);
-    ch.onMarket!(sibling,pool,100);
+    ch.onMarket!(sibling,pool,102);
   }
+  const walletSlot=ch.walletSlot.bind(ch);
+  if (!g) {ch.walletSlot=()=>11;ch.solSlot=11;}
   notice(100);notice(100);notice(99);
+  if (!g) {
+    assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    ch.solSlot=10;ch.onBalances!(sibling,{yes:0,no:0,usdc:25e6},11);await feed["refresh"]();
+    assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
+    await ch.refreshSol();ch.onBalances!(sibling,{yes:0,no:0,usdc:25e6},11);ch.walletSlot=walletSlot;
+  }
   await until(()=>sends.length===1);
   await assert.rejects(ch.send(action("claim",m,"claim",null,.5,null),[]),/in flight/);
   release();
@@ -174,14 +209,27 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     assert.equal(subscriptions.length,3);assert.equal(subscriptions[2].params[0],m);
     return;
   }
-  ch.market=async()=>pool;ch.lp=async()=>null;
+  let httpSlot=105;
+  ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:httpSlot},value:{owner:ch.client.programId,data:Buffer.from(data,"base64"),lamports:1,executable:false}});
+  ch.lp=async()=>null;
   pm.market=async()=>parseMarket({slug:"fixture",question:"Fixture?",conditionId:"cond",outcomes:["Yes","No"],
     clobTokenIds:[token,"102"],closed:false,endDate:new Date((now+10000)*1000).toISOString()});
   pm.usable=async()=>pm.cached(token);
-  let slow=0;ch.send=async(memo,_,opts)=>{if(memo.k==="trade"){assert.ok(await opts?.prepareSwap?.());slow++;}return 200;};
-  book(.74);await track(ch,pm,r,feed);assert.equal(slow,1);
-  socket.emit("close");slow=0;
-  await track(ch,pm,r,feed);assert.equal(slow,1);
+  const slow:Transaction[]=[];
+  ch.rpc.sendRawTransaction=async bytes=>{slow.push(Transaction.from(bytes));return ch.account(m).pending!.signature;};
+  let reservations=0;
+  ch.freeCash=async()=>{if (++reservations===1) book(.76);return 25e6;};
+  const exposure=ch.account(m).exposure,started=Math.floor(Date.now()/1000);
+  book(.74);await track(ch,pm,r,feed);assert.equal(slow.length,1);assert.equal(reservations,2);
+  assert.equal(JSON.parse(slow[0].instructions.at(-1)!.data.toString()).ref,.76);
+  const encoded=slow[0].instructions.at(-2)!.data,amount=Number(encoded.readBigUInt64LE(encoded.length-16));
+  const minimum=Number(encoded.readBigUInt64LE(encoded.length-8));
+  assert.ok(Array.from({length:Math.floor(Date.now()/1000)-started+1},(_,i)=>
+    sizeTrade(pool,.76,{yes:0,no:0,usdc:25e6,exposure},c,started+i).trade).some(q=>q?.amountIn===amount && q.minOutput===minimum));
+  ch.freeCash=async()=>{notice(110);feed.source(m,false);return 25e6;};
+  await track(ch,pm,r,feed);assert.equal(slow.length,1);assert.equal(ch.account(m).pending,undefined);
+  socket.emit("close");httpSlot=111;ch.freeCash=async()=>25e6;book(.77);
+  await track(ch,pm,r,feed);assert.equal(slow.length,2);
   await until(()=>!!feed["socket"] && feed["socket"]!==socket);
   feed["socket"]!.emit("open");assert.equal(subscriptions.length,2);
 });

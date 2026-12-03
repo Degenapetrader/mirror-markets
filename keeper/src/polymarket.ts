@@ -130,6 +130,7 @@ export function heartbeat(ws: WebSocket) {
 }
 
 export class Polymarket {
+  onSource?:(slug:string,market?:PMMarket)=>void;
   private c: Config;
   private socket?: WebSocket;
   private reconnect?: NodeJS.Timeout;
@@ -147,12 +148,16 @@ export class Polymarket {
     return r.json().catch(()=>{throw new Error(host+" HTTP "+r.status);});
   }
   async market(slug: string) {
-    const m = parseMarket(await this.get("https://gamma-api.polymarket.com/markets/slug/" + encodeURIComponent(slug)));
+    const raw=await this.get("https://gamma-api.polymarket.com/markets/slug/" + encodeURIComponent(slug));
+    let m:PMMarket;
+    try { m=parseMarket(raw); } catch (error) {this.onSource?.(slug);throw error;}
+    this.onSource?.(slug,m);
     if (m.slug !== slug) throw new Error("Gamma market slug mismatch");
     return m;
   }
   async event(slug: string) {
     const e = parseEvent(await this.get("https://gamma-api.polymarket.com/events/slug/" + encodeURIComponent(slug)));
+    for (const m of e.markets) this.onSource?.(m.slug,m);
     if (e.slug !== slug) throw new Error("Gamma event slug mismatch");
     return e;
   }
@@ -206,18 +211,22 @@ export class Polymarket {
       this.cache.set(token,{time:live.time,checkedAt:now});
     }
     const q = "?token_id=" + encodeURIComponent(token);
+    const atRequest=this.cache.get(token);
     try {
       const book = await this.get("https://clob.polymarket.com/book"+q);
       if (object(book).asset_id !== token) throw new Error("CLOB asset mismatch");
       const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
       if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
+      if (latest && latest!==atRequest && latest.time===time) {
+        if ("mid" in latest) return latest;
+        throw new Error("REST book predates invalidation");
+      }
       if (latest && latest.time > time) {
         if ("mid" in latest && latest.checkedAt!==undefined) return latest;
         throw new Error("REST book predates invalidation");
       }
       const subscribed=this.tokens.has(token),checkedAt=latest?.checkedAt;
-      if (subscribed && !(latest && "mid" in latest && latest!==live && latest.time===time))
-        this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
+      if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
       const p=parseBook(book);
       if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
       return p;

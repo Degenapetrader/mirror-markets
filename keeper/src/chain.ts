@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LAMPORTS_PER_SOL, Connection, ComputeBudgetProgram, Keypair, PublicKey, SendTransactionError, SolanaJSONRPCError, Transaction, VersionedTransaction, type AccountInfo, type TransactionInstruction } from "@solana/web3.js";
@@ -54,7 +55,8 @@ async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
 }
 type FastTiming = {triggerSlot:number;receivedAt:number;decidedAt:number;sentAt?:number};
 type Blockhash = Awaited<ReturnType<Connection["getLatestBlockhashAndContext"]>>;
-type PoolContext = {slot:number;generation:number};
+type PoolContext = {slot:number;generation:number;hash?:string|null};
+export const poolHash=(data:Buffer|undefined)=>data ? createHash("sha256").update(data).digest("hex") : "absent";
 type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number; fast?:FastTiming;
   expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
 interface Account { exposure: number; alignedSpend: number; confirmedSlot?: number; pending?: Pending; status?:Status;
@@ -442,16 +444,21 @@ export class Chain {
     return minContextSlot ? this.pinned<LpPositionAccount>("lpPosition",this.client.lpPosition(market,this.signer),minContextSlot)
       : this.client.fetchLpPosition(market,this.signer);
   }
-  poolContext(m:string) { return {...(this.poolHeads.get(m) ?? {slot:-1,generation:0})}; }
+  poolContext(m:string):PoolContext { return {...(this.poolHeads.get(m) ?? {slot:-1,generation:0})}; }
   resetPool(m:string) {
     const head=this.poolContext(m);
     this.poolHeads.set(m,{...head,generation:head.generation+1});
   }
-  observePool(m:string,pool:MarketAccount|null,slot:number,generation=this.poolContext(m).generation) {
+  observePool(m:string,pool:MarketAccount|null,slot:number,hash?:string,generation=this.poolContext(m).generation) {
     const head=this.poolContext(m);
-    this.poolHeads.set(m,{...head,slot:Math.max(head.slot,slot)});
-    if (pool) this.contexts.set(pool,{slot,generation});
-    return generation===head.generation;
+    if (slot>head.slot) {head.slot=slot;head.hash=hash;}
+    else if (slot===head.slot && hash!==undefined) {
+      if (head.hash===undefined) head.hash=hash;
+      else if (head.hash!==null && hash!==head.hash) {head.hash=null;head.generation++;}
+    }
+    this.poolHeads.set(m,head);
+    if (pool) this.contexts.set(pool,{slot,generation,hash});
+    return generation===head.generation && head.hash!==null;
   }
   quoteCheck(pm:Polymarket,entries:Entry[],books:Price[]|null,pools:(MarketAccount|PoolContext)[]) {
     const contexts=pools.map(p=>"generation" in p ? p : this.contexts.get(p));
@@ -463,17 +470,19 @@ export class Chain {
             throw new Error("Contributing book changed before submission");
         }
         const context=contexts[i],head=this.poolContext(e.m);
-        if (!context || context.generation!==head.generation || context.slot<Math.max(head.slot,this.confirmationSlot(e.m)) ||
+        if (!context || head.hash===null || (context.slot===head.slot && context.hash!==head.hash) ||
+            context.generation!==head.generation || context.slot<Math.max(head.slot,this.confirmationSlot(e.m)) ||
             (entries.length>1 && this.awaitingSubscription?.(e.m)))
           throw new Error("Contributing pool awaits current snapshot");
       }
     };
   }
-  async market(key: PublicKey,context=this.poolContext(key.toBase58())) {
+  async market(key: PublicKey,context=this.poolContext(key.toBase58()),minSlot=0) {
     const m=key.toBase58();
-    const reply=await this.rpc.getAccountInfoAndContext(key,{commitment:"confirmed",minContextSlot:this.confirmationSlot(m)});
+    const reply=await this.rpc.getAccountInfoAndContext(key,{commitment:"confirmed",minContextSlot:Math.max(minSlot,this.confirmationSlot(m))});
     context.slot=reply.context.slot;
-    const current=this.observePool(m,null,context.slot,context.generation);
+    context.hash=poolHash(reply.value?.data);
+    const current=this.observePool(m,null,context.slot,context.hash,context.generation);
     const a=this.decode<MarketAccount>("market",reply.value);
     if (a && (!a.authority.equals(this.signer) || !a.collateralMint.equals(this.client.collateralMint)))
       throw new Error("Market authority or collateral mismatch");
@@ -491,7 +500,8 @@ export class Chain {
     const infos=reply.value;
     const current=keys.map((key,i)=>{
       contexts[i].slot=reply.context.slot;
-      return this.observePool(key.toBase58(),null,reply.context.slot,contexts[i].generation);
+      const hash=poolHash(infos[i]?.data);contexts[i].hash=hash;
+      return this.observePool(key.toBase58(),null,reply.context.slot,hash,contexts[i].generation);
     });
     const markets=keys.map((key,i)=>{
       const m=this.decode<MarketAccount>("market",infos[i]);

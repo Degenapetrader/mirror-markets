@@ -84,21 +84,20 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       if (!ch.canSpend) return;
       const packet=await fitOpening(mapping,marketId,end,ref,group?.count);
       if (mapping.label!==e.label) await registry.openingLabel(e.m,mapping.label);
+      await ch.send(packet.memo,packet.ixs,{
+        mapping,createsMarket:true,cost:packet.atomic ? ch.c.seed : 0,expectedDeposit:packet.atomic ? ch.c.seed : undefined,
+        finalCheck:openingBook && ch.quoteCheck(pm,[e],[openingBook],[context]),beforeSubmit:openingBook && (async()=>{
+          const source=await pm.market(e.pm.slug);
+          eligible(source);
+          if (source.cond!==e.pm.cond || source.token!==e.pm.token || source.end!==end) throw new Error("Gamma opening identity changed");
+          const latest=await pm.usable(e.pm.token);
+          if (Math.round(latest.mid*10000)!==Math.round(ref*10000) ||
+              Math.abs(latest.mid-price)*100>ch.c.band+0.5+1e-12) throw new Error("Standalone opening odds changed");
+        })});
       if (packet.atomic) {
-        await ch.send(packet.memo,packet.ixs,{
-          mapping,createsMarket:true,cost:ch.c.seed,expectedDeposit:ch.c.seed,
-          finalCheck:ch.quoteCheck(pm,[e],[openingBook!],[context]),beforeSubmit:async()=>{
-            const source=await pm.market(e.pm.slug);
-            eligible(source);
-            if (source.cond!==e.pm.cond || source.token!==e.pm.token || source.end!==end) throw new Error("Gamma opening identity changed");
-            const latest=await pm.usable(e.pm.token);
-            if (Math.round(latest.mid*10000)!==Math.round(ref*10000) ||
-                Math.abs(latest.mid-price)*100>ch.c.band+0.5+1e-12) throw new Error("Standalone opening odds changed");
-          }});
         if (!ch.c.dry) await registry.status([e.m],"tracking","opening seed confirmed");
         return;
       }
-      await ch.send(packet.memo,packet.ixs,{mapping,createsMarket:true});
     } else {
       ch.account(e.m);
       const label=decodeName(existing.name);
@@ -127,10 +126,19 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
     const cost=deposited || settlement ? 0 : amount;
     let followupPrice:number|undefined;
     let finalCheck:()=>undefined;
+    let recheckSeed:()=>Promise<void>;
     if (cost && existing && !existing.lZero.isZero() && await ch.depositBlocked(e.m,marketState(existing).price)) return;
     async function seedMemo() {
       const context=ch.poolContext(e.m),m=await ch.market(key,context),book=await pm.usable(e.pm.token,true),observed=book.mid;
-      const quoteCheck=ch.quoteCheck(pm,[e],[book],[context]);
+      let quoteCheck=ch.quoteCheck(pm,[e],[book],[context]);
+      recheckSeed=async()=>{
+        await pm.usable(e.pm.token);
+        const verified=ch.poolContext(e.m);
+        await ch.market(key,verified,context.slot);
+        if (!context.hash || verified.hash!==context.hash || verified.generation!==context.generation || verified.slot<context.slot)
+          throw new Error("Standalone seed pool changed after reservation");
+        quoteCheck=ch.quoteCheck(pm,[e],[book],[verified]);
+      };
       function projectedPrice() {
         const at=Math.floor(Date.now()/1000);
         if ((!m && !ch.c.dry) || m?.resolved || end<=at) throw new Error("Standalone seed market unavailable");
@@ -158,7 +166,7 @@ export async function refreshMirrors(ch: Chain, pm: Polymarket, registry: Regist
       } : seedMemo;
       const confirmed=await ch.send(memo,ixs,{cost,expectedDeposit:cost ? deposited+cost : undefined,
         validUntil:cost ? end*1000 : undefined,prepareDepositMemo:cost ? prepareDepositMemo : undefined,
-        beforeSubmit:cost && !group ? async()=>{await pm.usable(e.pm.token);} : undefined,
+        beforeSubmit:cost && !group ? ()=>recheckSeed() : undefined,
         finalCheck:cost ? ()=>finalCheck() : undefined,followupPrice:()=>followupPrice});
       if (cost && !ch.c.dry && confirmed===undefined) return;
     }

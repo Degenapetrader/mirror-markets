@@ -8,6 +8,7 @@ import type { LpPositionAccount } from "@pm-amm/sdk";
 import { Chain } from "../src/chain.ts";
 import { action } from "../src/memo.ts";
 import { config, root } from "../src/config.ts";
+import { Polymarket } from "../src/polymarket.ts";
 async function setup(t: import("node:test").TestContext,dry = false) {
   const dir = await mkdtemp(join(root,"keeper","test-send-"));
   t.after(async()=>{ await rm(dir,{recursive:true,force:true}); });
@@ -472,6 +473,22 @@ test("funding reads every group market and the destination LP in one pinned RPC 
   });
   const snapshot=await ch.fundingSnapshot(legs,dest);
   assert.equal(requests,1);assert.equal(snapshot.markets.length,2);assert.ok(snapshot.lp);
+});
+test("a same-slot HTTP conflict on a sibling invalidates the funding quote until a newer snapshot",async t=>{
+  const {ch,c,m}=await setup(t),sibling=ch.client.marketPda(2),keys=[m,sibling],pm=new Polymarket(c);
+  const entries=keys.map(key=>({v:1,k:"mirror",m:key.toBase58(),g:ch.client.groupPda(1).toBase58(),
+    label:"leg",pm:{slug:"leg",token:"1",cond:"leg"},status:"tracking"} as const));
+  let slot=73,byte=1;
+  const info=(v:number)=>({owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([v])});
+  ch.rpc.getMultipleAccountsInfoAndContext=async()=>({context:{slot},value:[info(0),info(1),null]});
+  ch.rpc.getAccountInfoAndContext=async()=>({context:{slot},value:info(byte)});
+  t.mock.method(ch.client.program.coder.accounts,"decode",()=>({authority:ch.signer,collateralMint:ch.client.collateralMint}));
+  const quote=async()=>ch.quoteCheck(pm,entries,null,(await ch.fundingSnapshot(keys,m)).markets);
+  const original=await quote();
+  await ch.market(sibling);assert.doesNotThrow(original);
+  byte=2;await ch.market(sibling);assert.throws(original,/current snapshot/);
+  byte=1;await ch.market(sibling);assert.throws(await quote(),/current snapshot/);
+  slot++;assert.doesNotThrow(await quote());assert.throws(original,/current snapshot/);
 });
 test("a status-only transaction is confirmed once and deduplicated across restart",async t=>{
   const {ch,buy,file,c,key}=await setup(t); let sends=0;

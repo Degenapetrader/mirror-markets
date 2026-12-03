@@ -162,7 +162,9 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     socket.emit("open");frame({id:1,result:42});frame({id:2,result:43});
     complete();await prior;ch.rpc.getAccountInfoAndContext=getInfo;
     notice(93);await sleep(5);assert.equal(sends.length,0);assert.equal(feed["tracked"].get(sibling)?.slowPool,undefined);
+    const idleReplay=t.mock.method(feed as any,"decide");
     notice(99,data,43);assert.equal(feed["tracked"].get(sibling)?.latest?.slot,99);
+    assert.equal(idleReplay.mock.callCount(),0);idleReplay.mock.restore();
     const send=ch.send.bind(ch);
     let checked=0;
     let change=()=>httpPool(sibling,pool,100); // A newer slot alone invalidates the signed decision.
@@ -175,6 +177,18 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     assert.equal(checked,2);assert.equal(sends.length,0);assert.equal(ch.account(m).pending,undefined);assert.equal(feed["tracked"].get(m)!.queued,true);
     ch.send=send;book(.4,"103");
   }
+  if (!g) {
+    const send=ch.send.bind(ch);
+    ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:96},value:{owner:ch.client.programId,
+      data:Buffer.from(otherData,"base64"),lamports:1,executable:false}});
+    let rechecked=false;
+    ch.send=(memo,ixs,opts)=>send(memo,ixs,{...opts,beforeSubmit:async()=>{
+      assert.ok(ch.account(m).pending);await ch.market(key);rechecked=true;
+    }});
+    notice(96);await until(()=>!ch.sending.has(m));
+    assert.ok(rechecked);assert.equal(sends.length,0);assert.equal(ch.account(m).pending,undefined);
+    ch.send=send;
+  }
   notice(98);notice(98,otherData);notice(98);
   await until(()=>!ch.sending.has(m));assert.equal(sends.length,0);
   if (g) {
@@ -184,7 +198,24 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
     httpPool(sibling,pool,102);
   }
   const walletSlot=ch.walletSlot.bind(ch);
-  if (!g) {feed["hash"]!.at-=4001;}
+  if (!g) {
+    const tracked=feed["tracked"].get(m)!;
+    feed["hash"]!.at-=4001;notice(99);assert.equal(tracked.queued,true);
+    feed["disconnect"]();feed["connect"]();socket=feed["socket"]!;
+    Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});socket.emit("open");frame({id:1,result:42});
+    await feed["refresh"]();notice(99,otherData);assert.equal(tracked.queued,false);assert.equal(tracked.latest,undefined);
+    const decisions=t.mock.method(feed as any,"decide");
+    tracked.inventory!.at-=c.staleSecs*1000+1;
+    notice(100);assert.equal(tracked.queued,true);assert.equal(sends.length,0);
+    feed["hash"]!.at-=4001;ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);
+    assert.equal(decisions.mock.callCount(),2);assert.equal(tracked.queued,true);
+    feed["disconnect"]();feed["connect"]();socket=feed["socket"]!;
+    Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});socket.emit("open");frame({id:1,result:42});
+    ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);await feed["refresh"]();
+    notice(99);assert.equal(decisions.mock.callCount(),2);assert.equal(tracked.latest,undefined);assert.equal(sends.length,0);
+    feed["hash"]!.at-=4001;
+    notice(100);assert.equal(decisions.mock.callCount(),3);assert.equal(tracked.queued,true);decisions.mock.restore();
+  }
   notice(100);notice(100);notice(99);
   if (!g) {
     assert.equal(feed["tracked"].get(m)!.queued,true);assert.equal(sends.length,0);
@@ -265,12 +296,37 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   const minimum=Number(encoded.readBigUInt64LE(encoded.length-8));
   assert.ok(Array.from({length:Math.floor(Date.now()/1000)-started+1},(_,i)=>
     sizeTrade(pool,.76,{yes:0,no:0,usdc:25e6,exposure},c,started+i).trade).some(q=>q?.amountIn===amount && q.minOutput===minimum));
+  ch.freeCash=async()=>{notice(httpSlot,otherData);return 25e6;};
+  await track(ch,pm,r,feed);assert.equal(slow.length,1);assert.equal(ch.account(m).pending,undefined);
+  httpSlot++;
   ch.freeCash=async()=>{notice(110);feed.source(m,false);return 25e6;};
   await track(ch,pm,r,feed);assert.equal(slow.length,1);assert.equal(ch.account(m).pending,undefined);
   socket.emit("close");httpSlot=111;ch.freeCash=async()=>25e6;book(.77);
   await track(ch,pm,r,feed);assert.equal(slow.length,2);
   await until(()=>!!feed["socket"] && feed["socket"]!==socket);
-  feed["socket"]!.emit("open");assert.equal(subscriptions.length,2);
+  feed["socket"]!.emit("open");assert.equal(subscriptions.length,4);
+});
+test("terminal subscription rejection admits a fresh HTTP group quote and disables push for that leg",async t=>{
+  const c=config({}),ch=new Chain(c,Keypair.generate()),r=new Registry("",true),pm=new Polymarket(c);
+  const keys=[ch.client.marketPda(1),ch.client.marketPda(2)],g=ch.client.groupPda(1).toBase58();
+  r.entries=keys.map((k,i)=>({v:1,k:"mirror",status:"tracking",m:k.toBase58(),g,label:"group",pm:{slug:"leg"+i,cond:"leg"+i,token:String(i)}}));
+  ch.devnetVerified=true;
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:6},value:{blockhash:PublicKey.default.toBase58(),lastValidBlockHeight:100}});
+  ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:6},value:{lamports:1,executable:false,owner:ch.client.programId,data:Buffer.from([1])}});
+  t.mock.method(ch.client.program.coder.accounts,"decode",()=>({authority:ch.signer,collateralMint:ch.client.collateralMint}));
+  t.mock.method(https,"request",()=>Object.assign(new EventEmitter(),{end(){}}));
+  const requests:string[]=[];t.mock.method(WebSocket.prototype,"send",(data:string)=>requests.push(JSON.parse(data).params[0]));
+  t.mock.method(WebSocket.prototype,"terminate",function(this:WebSocket){this.emit("close");});
+  const feed=new FastPath(ch,pm,r);t.after(()=>{ch.stopping=true;feed.close();});feed.start();
+  const socket=feed["socket"]!;Object.defineProperty(socket,"readyState",{value:WebSocket.OPEN});socket.emit("open");
+  const frame=(v:unknown)=>socket.emit("message",Buffer.from(JSON.stringify(v)),false);
+  frame({id:1,result:41});
+  const quote=async()=>ch.quoteCheck(pm,r.entries,null,(await Promise.all(keys.map(k=>ch.market(k)))).map(p=>p!));
+  const waiting=await quote();assert.throws(waiting,/current snapshot/);
+  frame({id:2,error:{code:-32602}});assert.throws(waiting,/current snapshot/);
+  assert.doesNotThrow(await quote());assert.equal(ch.awaitingSubscription!(r.entries[1].m),false);
+  feed["disconnect"]();feed["connect"]();feed["socket"]!.emit("open");
+  assert.deepEqual(requests,[r.entries[0].m,r.entries[1].m,r.entries[0].m]);
 });
 test("invalid tracking entries and individual subscription errors leave healthy subscriptions active",t=>{
   t.mock.timers.enable({apis:["setTimeout","setInterval"]});

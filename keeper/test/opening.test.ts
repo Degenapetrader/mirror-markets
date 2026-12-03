@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { capitalPhi, inversePhi, phi } from "../../shared/quote.ts";
 import { createRequire } from "node:module";
@@ -39,8 +39,8 @@ test("a legacy standalone create is seeded when a live midpoint returns to boots
   pm.price=async()=>({time:Date.now(),observedAt:Date.now(),bid:.49,ask:.51,mid:.5});
   let deposited=0, seeds=0;
   await writeFile(c.registry,JSON.stringify([legacyOpening(ch,"condition",end,.5)])); await r.load();
-  ch.market=async()=>({endTs:{toNumber:()=>end},group:PublicKey.default,initialPriceBps:5000,
-    lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount);
+  ch.market=async(_,context)=>{if (context) context.hash="empty";return {endTs:{toNumber:()=>end},group:PublicKey.default,initialPriceBps:5000,
+    lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount;};
   ch.account=()=>({exposure:deposited,alignedSpend:0});
   ch.client.fetchLpPosition=async()=>deposited?{collateralDeposited:{toNumber:()=>deposited}} as LpPositionAccount:null;
   ch.send=async (memo,_,opts)=>{
@@ -88,7 +88,7 @@ test("legacy first seed and preflight retry check the projected empty or already
     endDate:new Date(end*1000).toISOString(),outcomes:["Yes","No"],clobTokenIds:["1","2"]});
   openingBook(pm,()=>mid);
   const z=inversePhi(.85), depth=60, fixed=(n:number)=>bn(BigInt(Math.round(n*2**48)));
-  ch.market=async(_,context)=>{if (context) context.slot=4;return {endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
+  ch.market=async(_,context)=>{if (context) {context.slot=4;context.hash=publicSeed?"funded":"empty";}return {endTs:bn(end),lastAccrualTs:bn(publicSeed?at:end-14400),initialPriceBps:7500,
     group:PublicKey.default,lZero:fixed(publicSeed?1:0),reserveNo:fixed(depth*(z*.85+phi(z))),
     reserveYes:fixed(depth*(z*.85+phi(z)-z)),winningSide:0,resolved:false} as MarketAccount;};
   let simulations=0;
@@ -174,6 +174,38 @@ async function discovery(t:import("node:test").TestContext) {
   ch.rpc.getSignatureStatuses=async()=>({context:{slot:4},value:[{slot:4,err:null,confirmationStatus:"confirmed",confirmations:1}]});
   return {c,ch,pm,end,sources};
 }
+test("separate seed rechecks bootstrap and reserve data after reservation and simulates a newly funded pool next loop",async t=>{
+  const {c,ch,pm,end}=await discovery(t),r=new Registry(c.registry,false);
+  const e=legacyOpening(ch,"fixture",end,.5);e.pm.token=(await pm.market(e.pm.slug)).token;
+  await writeFile(c.mirrors,JSON.stringify({binary:[],daily:[],group:[]}));
+  await writeFile(c.registry,JSON.stringify([e]));await r.load();
+  await writeFile(join(dirname(c.registry),"journal.json"),JSON.stringify({wallet:ch.signer.toBase58(),program:c.program,accounts:{[e.m]:{exposure:0,alignedSpend:0}}}));
+  await ch.load();ch.market=Chain.prototype.market.bind(ch);openingBook(pm,()=>.5);
+  const {bn}:typeof import("@pm-amm/sdk")=createRequire(import.meta.url)("@pm-amm/sdk");
+  let state=0,slot=5,checks=0,simulations=0,sends=0;
+  ch.rpc.getAccountInfoAndContext=async(_,options)=>{
+    if (ch.reservedCash()) {
+      assert.equal(typeof options==="object" && options.minContextSlot,slot);
+      checks++;slot++;
+      if (state<2) state++;
+    }
+    return {context:{slot},value:{owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([state])}};
+  };
+  t.mock.method(ch.client.program.coder.accounts,"decode",(_:string,data:Buffer)=>({
+    authority:ch.signer,collateralMint:ch.client.collateralMint,group:PublicKey.default,name:[88],
+    initialPriceBps:5000,endTs:bn(end),lastAccrualTs:bn(end-3600),lZero:bn(BigInt(data[0])<<48n),
+    reserveYes:bn(data[0]),reserveNo:bn(data[0]),resolved:false,winningSide:0
+  }));
+  ch.rpc.simulateTransaction=async()=>{simulations++;return {context:{slot},value:{err:null,logs:[]}};};
+  ch.rpc.sendRawTransaction=async bytes=>{sends++;assert.equal(JSON.parse(Transaction.from(bytes).instructions.at(-1)!.data.toString()).pool,.5);return "seed";};
+  for (const simulated of [0,1]) {
+    await refreshMirrors(ch,pm,r);
+    assert.equal(simulations,simulated);assert.equal(sends,0);assert.equal(ch.account(e.m).pending,undefined);
+    assert.equal(r.entries[0].status,"opening");assert.equal(ch.account(e.m).exposure,0);
+  }
+  await refreshMirrors(ch,pm,r);assert.equal(checks,3);assert.equal(simulations,2);assert.equal(sends,1);
+  assert.equal(ch.account(e.m).exposure,c.seed);assert.equal(r.entries[0].status,"tracking");
+});
 test("actual memo fits at the packet limit; one extra slug byte selects separate create and price-checked seed",async t=>{
   for (const extra of [0,1]) {
     const {c,ch,pm,end,sources}=await discovery(t), r=new Registry(c.registry,false);
@@ -188,12 +220,31 @@ test("actual memo fits at the packet limit; one extra slug byte selects separate
     pm.market=async()=>sources(slug,cond);
     let mid=.5, created=false;
     openingBook(pm,()=>mid);
-    ch.market=async(_,context)=>{if (context) context.slot=4;return created ? {name:[88],group:PublicKey.default,endTs:{toNumber:()=>end},initialPriceBps:5000,
+    ch.market=async(_,context)=>{if (context) {context.slot=4;context.hash=created?"empty":"absent";}return created ? {name:[88],group:PublicKey.default,endTs:{toNumber:()=>end},initialPriceBps:5000,
       lZero:{isZero:()=>true},lastAccrualTs:{toNumber:()=>end-3600}} as MarketAccount:null;};
     const sent:Transaction[]=[];
     ch.rpc.sendRawTransaction=async bytes=>{
       sent.push(Transaction.from(bytes));created=true;if(extra && sent.length===1) mid=.54;return "sig";
     };
+    if (extra) {
+      const source=pm.market,usable=pm.usable.bind(pm);
+      for (const change of ["closed","identity","odds","timestamp"]) {
+        let checked=false;
+        pm.market=async slug=>{
+          const p=await source(slug);
+          if (!ch.sending.has(m)) return p;
+          checked=true;assert.equal(ch.account(m).pending?.kind,"create");
+          return {...p,closed:change==="closed",cond:change==="identity"?"wrong":p.cond};
+        };
+        pm.usable=async(token,opening)=>{
+          const book=await usable(token,opening);
+          if (ch.sending.has(m) && change==="timestamp") pm["cache"].set(token,{...book,time:book.time+1});
+          return ch.sending.has(m) && change==="odds" ? {...book,mid:.54} : book;
+        };
+        await refreshMirrors(ch,pm,r);assert.ok(checked);assert.equal(sent.length,0);assert.equal(ch.account(m).pending,undefined);
+      }
+      pm.market=source;pm.usable=usable;
+    }
     await refreshMirrors(ch,pm,r);
     assert.equal(sent.length,1);
     const instructions=(tx:Transaction)=>tx.instructions.filter(ix=>ix.programId.equals(ch.client.programId)).map(ix=>ix.data);

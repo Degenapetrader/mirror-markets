@@ -69,7 +69,7 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
     endTs:{toNumber:()=>end},lastAccrualTs:{toNumber:()=>end-86400},lZero:1n<<48n,reserveYes:index(k.toBase58())===extremeLeg ? 1000n<<48n : 0n,reserveNo:0n,
     resolved:false,winningSide:0} as unknown as MarketAccount);
   ch.market=async k=>pool(k);
-  ch.fundingSnapshot=async(markets,dest)=>({markets:markets.map(pool),lp:await ch.lp(dest)});
+  ch.fundingSnapshot=async(markets,dest)=>({markets:markets.map(pool),lp:dest ? await ch.lp(dest) : null});
   pm.market=async slug=>parseMarket({slug,question:slug,conditionId:slug,clobTokenIds:[slug,"other"],outcomes:["Yes","No"],
     closed:false,endDate:new Date(end*1000).toISOString()});
   pm.price=async token=>{

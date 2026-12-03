@@ -148,6 +148,7 @@ export class Polymarket {
     return r.json().catch(()=>{throw new Error(host+" HTTP "+r.status);});
   }
   async market(slug: string) {
+    this.onSource?.(slug);
     const raw=await this.get("https://gamma-api.polymarket.com/markets/slug/" + encodeURIComponent(slug));
     let m:PMMarket;
     try { m=parseMarket(raw); } catch (error) {this.onSource?.(slug);throw error;}
@@ -209,32 +210,26 @@ export class Polymarket {
       }
       // Make a quiet book unavailable until REST validates it, including on fetch failure.
       this.cache.set(token,{time:live.time,checkedAt:now});
-    }
+    } else if (live && "mid" in live) this.cache.set(token,{time:live.time});
     const q = "?token_id=" + encodeURIComponent(token);
     const atRequest=this.cache.get(token);
-    try {
-      const book = await this.get("https://clob.polymarket.com/book"+q);
-      if (object(book).asset_id !== token) throw new Error("CLOB asset mismatch");
-      const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
-      if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
-      if (latest && latest!==atRequest && latest.time===time) {
-        if ("mid" in latest) return latest;
-        throw new Error("REST book predates invalidation");
-      }
-      if (latest && latest.time > time) {
-        if ("mid" in latest && latest.checkedAt!==undefined) return latest;
-        throw new Error("REST book predates invalidation");
-      }
-      const subscribed=this.tokens.has(token) || !!(atRequest && latest),checkedAt=latest?.checkedAt;
-      if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
-      const p=parseBook(book);
-      if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
-      return p;
-    } catch (error) {
-      if (live && "mid" in live && live.checkedAt===undefined && this.cache.get(token)===live)
-        this.cache.set(token,{time:live.time});
-      throw error;
+    const book = await this.get("https://clob.polymarket.com/book"+q);
+    if (object(book).asset_id !== token) throw new Error("CLOB asset mismatch");
+    const time = bookTime(object(book).timestamp), latest = this.cache.get(token);
+    if (time > Date.now()+clockSkewMs) throw new Error("stale or future price");
+    if (latest && latest!==atRequest && latest.time===time) {
+      if ("mid" in latest) return latest;
+      throw new Error("REST book predates invalidation");
     }
+    if (latest && latest.time > time) {
+      if ("mid" in latest && latest.checkedAt!==undefined) return latest;
+      throw new Error("REST book predates invalidation");
+    }
+    const subscribed=this.tokens.has(token) || !!(atRequest && latest),checkedAt=latest?.checkedAt;
+    if (subscribed) this.cache.set(token,checkedAt===undefined ? {time} : {time,checkedAt});
+    const p=parseBook(book);
+    if (subscribed) this.cache.set(token,{...p,checkedAt:checkedAt===undefined ? undefined : p.observedAt});
+    return p;
   }
   cached(token:string) {
     const b=this.cache.get(token);

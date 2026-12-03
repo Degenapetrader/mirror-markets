@@ -48,15 +48,19 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     const key = new PublicKey(e.m);
     function packet(k:"claim"|"redeem",why:string) {
       const entries=Array.isArray(reference) ? reference : [e],price=marketState(m).price;
-      let books:Price[]|null=null,ref=typeof reference==="number" ? reference : null;
+      let books:Price[]|null=null,bookEntries=[e],ref=typeof reference==="number" ? reference : null;
       if (Array.isArray(reference)) {
-        try {books=entries.map(leg=>pm.cached(leg.pm.token));} catch { /* Maintenance can proceed without a live reference. */ }
-        if (books) {
-          ref=books[entries.indexOf(e)].mid;
-          if (e.g) why+=", normalized target "+(ref/books.reduce((sum,b)=>sum+b.mid,0)).toFixed(4);
-        }
+        try {
+          const own=pm.cached(e.pm.token);
+          books=[own];ref=own.mid;
+          if (e.g) {
+            books=entries.map(leg=>leg===e ? own : pm.cached(leg.pm.token));
+            bookEntries=entries;
+            why+=", normalized target "+(ref/books.reduce((sum,b)=>sum+b.mid,0)).toFixed(4);
+          }
+        } catch { /* Only usable books contribute to the maintenance memo. */ }
       }
-      return {memo:action(k,e.m,why,ref,price,k==="redeem" ? price : null),finalCheck:ch.quoteCheck(pm,[e],books,[m],entries)};
+      return {memo:action(k,e.m,why,ref,price,k==="redeem" ? price : null),finalCheck:ch.quoteCheck(pm,[e],books,[m],bookEntries)};
     }
     const lp = await ch.lp(key);
     let claimSlot;
@@ -264,13 +268,13 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     type Refs=Awaited<ReturnType<typeof references>>;
     const forLeg=(i:number,verify?: (latest:Refs)=>Promise<void>)=>async()=>{
       const latest=await references();
-      await refreshPools();
-      const total=sum();
-      if (total===undefined) throw new Error("Group pool awaiting refresh");
-      const finalCheck=ch.quoteCheck(pm,legs,latest.raw,markets.map(m=>m!));
+      const snapshot=await ch.fundingSnapshot(slots);
+      markets.splice(0,markets.length,...snapshot.markets);
+      const total=snapshot.markets.reduce((s,m)=>s+marketState(m).price,0);
+      const finalCheck=ch.quoteCheck(pm,legs,latest.raw,snapshot.markets);
       await verify?.(latest);
       return {price:latest.targets[i],rawRef:latest.raw[i].mid,rawSum:latest.rawSum,oldest:Math.min(...latest.raw.map(p=>p.observedAt)),
-        recheck:()=>revalidate(legs,latest.raw),finalCheck,sum:total,market:markets[i]!};
+        recheck:()=>revalidate(legs,latest.raw),finalCheck,sum:total,market:snapshot.markets[i]};
     };
     let initial:Refs|undefined;
     await guard(g,async()=>{initial=await references();});
@@ -280,9 +284,11 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       const key = new PublicKey(e.m);
       await guard(e.m,async()=>{
         const p = await source(e);
-        if (p.closed || m!.resolved || !initial) throw new Error("Group leg closed or reference unavailable");
+        if (p.closed || m!.resolved) throw new Error("Group leg closed or reference unavailable");
+        live=legs;
+        if (!initial) throw new Error("Group leg closed or reference unavailable");
         if (initial.raw.some(p=>Date.now()-p.observedAt>c.staleSecs*500)) initial=await references();
-        let refs=initial; live=legs;
+        let refs=initial;
         while (!ch.stopping && (!aligning || !aligned(m!,refs.targets[i]))) {
           if (!await trade(e,m!,refs.targets[i],aligning,sum(),forLeg(i)) || c.dry) break;
           markets[i] = m = await pool(key);
@@ -307,9 +313,6 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     function fundingGate(prices: Price[]) {
       const total=sum();
       return total!==undefined && individual(prices) && Math.abs(total-1)*100<=c.band+0.5;
-    }
-    async function refreshPools() {
-      for (const [j,leg] of legs.entries()) markets[j]=(await ch.market(new PublicKey(leg.m))) ?? undefined;
     }
     async function bestCorrection(prices:Price[]) {
       const total=sum();

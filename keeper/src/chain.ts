@@ -55,7 +55,7 @@ async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
 }
 type FastTiming = {triggerSlot:number;receivedAt:number;decidedAt:number;sentAt?:number};
 type Blockhash = Awaited<ReturnType<Connection["getLatestBlockhashAndContext"]>>;
-type PoolContext = {slot:number;generation:number;hash?:string|null};
+type PoolContext = {slot:number;generation:number;lostAtGeneration?:number;hash?:string|null};
 export const poolHash=(data:Buffer|undefined)=>data ? createHash("sha256").update(data).digest("hex") : "absent";
 type Pending = { signature: string; slot: number; lastValidBlockHeight: number; cost: number; align: number; fast?:FastTiming;
   expectedDeposit?:number; kind?:Action["k"]|"status"; status?:Status };
@@ -445,9 +445,11 @@ export class Chain {
       : this.client.fetchLpPosition(market,this.signer);
   }
   poolContext(m:string):PoolContext { return {...(this.poolHeads.get(m) ?? {slot:-1,generation:0})}; }
-  resetPool(m:string) {
+  resetPool(m:string,lostActive=false) {
     const head=this.poolContext(m);
-    this.poolHeads.set(m,{...head,generation:head.generation+1});
+    head.generation++;
+    if (lostActive) head.lostAtGeneration=head.generation;
+    this.poolHeads.set(m,head);
   }
   observePool(m:string,pool:MarketAccount|null,slot:number,hash?:string,generation=this.poolContext(m).generation) {
     const head=this.poolContext(m);
@@ -470,7 +472,7 @@ export class Chain {
       }
       for (const [i,e] of entries.entries()) {
         const context=contexts[i],head=this.poolContext(e.m);
-        if (!context || head.hash===null || (context.slot===head.slot && context.hash!==head.hash) ||
+        if (!context || context.generation<(head.lostAtGeneration ?? 0) || head.hash===null || (context.slot===head.slot && context.hash!==head.hash) ||
             context.slot<Math.max(head.slot,this.confirmationSlot(e.m)))
           throw new Error("Contributing pool awaits current snapshot");
       }
@@ -491,10 +493,10 @@ export class Chain {
     }
     return a;
   }
-  async fundingSnapshot(keys:PublicKey[],destination:PublicKey) {
-    const lpKey=this.client.lpPosition(destination,this.signer);
+  async fundingSnapshot(keys:PublicKey[],destination?:PublicKey) {
+    const accounts=destination ? [...keys,this.client.lpPosition(destination,this.signer)] : keys;
     const contexts=keys.map(k=>this.poolContext(k.toBase58()));
-    const reply=await this.rpc.getMultipleAccountsInfoAndContext([...keys,lpKey],{commitment:"confirmed",
+    const reply=await this.rpc.getMultipleAccountsInfoAndContext(accounts,{commitment:"confirmed",
       minContextSlot:this.confirmationSlot(...keys.map(k=>k.toBase58()))});
     const infos=reply.value;
     const current=keys.map((key,i)=>{
@@ -510,7 +512,7 @@ export class Chain {
       if (current[i]) this.onMarket?.(key.toBase58(),m,reply.context.slot);
       return m;
     });
-    return {markets,lp:this.decode<LpPositionAccount>("lpPosition",infos[keys.length])};
+    return {markets,lp:destination ? this.decode<LpPositionAccount>("lpPosition",infos[keys.length]) : null};
   }
   async group(key: PublicKey, minContextSlot=this.confirmationSlot(key.toBase58())) {
     const g = minContextSlot ? await this.pinned<GroupMarketAccount>("groupMarket",key,minContextSlot) : await this.client.fetchGroup(key);

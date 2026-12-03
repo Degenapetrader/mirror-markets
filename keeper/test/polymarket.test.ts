@@ -145,8 +145,14 @@ test("failed REST-only revalidation invalidates cached odds and preserves a conc
   response=Response.json({...book,timestamp});await pm.usable("101");
   let reply!:(value:Response)=>void;
   t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{reply=resolve;}));
+  const validating=pm.usable("101");
+  assert.throws(()=>pm.cached("101"),/awaiting validation/);
+  reply(Response.json({...book,timestamp}));await validating;
+  assert.equal(pm.cached("101").mid,.59);
   const checking=pm.usable("101");
+  assert.throws(()=>pm.cached("101"),/awaiting validation/);
   updateBooks(pm["cache"],{...book,timestamp:timestamp+1,asks:[{price:".62",size:"1"}]});
+  assert.equal(pm.cached("101").mid,.60);
   reply(new Response(null,{status:503}));await assert.rejects(checking);
   assert.equal(pm.cached("101").mid,.60);
 });

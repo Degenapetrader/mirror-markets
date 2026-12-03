@@ -33,9 +33,9 @@ export class FastPath {
     if (!ch.c.wsAllowed) {log("fast_disabled",{host:new URL(ch.c.ws).host});return;}
     if (!ch.devnetVerified) throw new Error("Push feed requires verified devnet genesis");
     this.pm.onSource=(slug,source)=>{
-      for (const e of this.registry.entries) if (e.g===null && (e.pm.slug===slug || e.pm.cond===source?.cond) &&
-          (!source || source.closed || source.slug!==e.pm.slug || source.token!==e.pm.token || source.cond!==e.pm.cond))
-        this.source(e.m,false);
+      for (const e of this.registry.entries) if (e.g===null && (e.pm.slug===slug || e.pm.cond===source?.cond))
+        this.source(e.m,!!source && !source.closed && slug===e.pm.slug && source.slug===e.pm.slug &&
+          source.token===e.pm.token && source.cond===e.pm.cond);
     };
     ch.onBalances=(m,b,slot)=>{
       const at=Date.now(), track=this.tracked.get(m);
@@ -53,7 +53,8 @@ export class FastPath {
     ch.onDiscard=m=>{const t=this.tracked.get(m);if (t?.latest) {t.queued=true;t.discarded=true;}};
     ch.onCashReleased=()=>{for (const id of this.tracked.keys()) this.resume(id);};
     ch.onMarket=(m,pool,slot)=>{
-      const t=this.tracked.get(m),trigger=t?.replay ?? (t?.queued ? t.latest : undefined);
+      const t=this.tracked.get(m),trigger=t?.replay ??
+        (t && (t.queued || (t.preparing===t.latest && slot>t.slot)) ? t.latest : undefined);
       if (!t || !trigger || t.subscription!=="active" || this.socket?.readyState!==WebSocket.OPEN ||
           slot<trigger.slot || trigger.slot<=t.eligibleAfter) return;
       const head=ch.poolContext(m);
@@ -107,7 +108,10 @@ export class FastPath {
   }
   source(m:string,open:boolean) {
     const t=this.tracked.get(m);
-    if (t) t.openAt=open ? Date.now() : undefined;
+    if (t) {
+      t.openAt=open ? Date.now() : undefined;
+      if (open) this.resume(m);
+    }
   }
   private skip(m:string,reason:string) {
     const t=this.tracked.get(m), at=Date.now();
@@ -117,7 +121,7 @@ export class FastPath {
   private sync() {
     const entries=this.registry.entries.filter(e=>e.status==="tracking" && e.g===null);
     let changed=false;
-    for (const m of this.tracked.keys()) if (!entries.some(e=>e.m===m)) {this.ch.resetPool(m);this.tracked.delete(m);changed=true;}
+    for (const [m,t] of this.tracked) if (!entries.some(e=>e.m===m)) {this.ch.resetPool(m,t.subscription==="active");this.tracked.delete(m);changed=true;}
     for (const e of entries) if (!this.tracked.has(e.m)) {
       try {
         const key=new PublicKey(e.m);
@@ -133,7 +137,7 @@ export class FastPath {
     for (const [m,t] of this.tracked) this.resetSubscription(m,t);
   }
   private resetSubscription(m:string,t:Tracked) {
-    this.ch.resetPool(m);
+    this.ch.resetPool(m,t.subscription==="active");
     if (t.latest && (t.queued || t.preparing===t.latest)) {
       const {slot,hash,at}=t.latest;t.replay={slot,hash,at};
     }
@@ -240,8 +244,8 @@ export class FastPath {
       const budget=ch.account(m);
       if (ch.sending.has(m) || budget.pending) {t.queued=true;this.skip(m,"market transaction pending");return;}
       t.queued=false;
-      const inv=t.inventory, hash=this.hash;
-      if (!inv || inv.slot<ch.confirmationSlot(m) || Date.now()-inv.at>c.staleSecs*1000) {
+      const inv=t.inventory, hash=this.hash,confirmed=ch.confirmationSlot(m);
+      if (!inv || inv.slot<confirmed || Date.now()-inv.at>c.staleSecs*1000) {
         t.queued=true;throw new Error("Inventory awaiting refresh");
       }
       if (!hash || Date.now()-hash.at>4000) {t.queued=true;throw new Error("Blockhash awaiting refresh");}
@@ -254,9 +258,12 @@ export class FastPath {
             n.slot<=t.eligibleAfter)
           throw new Error("Push snapshot superseded or expired");
         quoteCheck();
-        if (!t.openAt || Date.now()-t.openAt>c.staleSecs*1000 ||
-            !this.registry.entries.some(r=>r.m===m && r.g===null && r.status==="tracking" && !r.statusMemo))
+        if (!t.openAt || Date.now()-t.openAt>c.staleSecs*1000) {
+          t.queued=true;
           throw new Error("Market source awaiting validation");
+        }
+        if (!this.registry.entries.some(r=>r.m===m && r.g===null && r.status==="tracking" && !r.statusMemo))
+          throw new Error("Market no longer tracking");
       };
       check();
       const inventory={yes:inv.yes,no:inv.no,usdc:this.availableCash(),exposure:budget.exposure},at=Math.floor(Date.now()/1000);
@@ -280,6 +287,12 @@ export class FastPath {
         },finalCheck:()=>{
           check();
           if (cost && !this.fundedEvidenceFresh()) throw new Error("Wallet cash awaiting refresh");
+          const current=t.inventory,sellSide=target>trade.pool ? "no" : "yes";
+          if (!current || Date.now()-current.at>c.staleSecs*1000 || current.slot<confirmed || ch.confirmationSlot(m)!==confirmed ||
+              current[sellSide]!==inventory[sellSide] ||
+              (cost && this.availableCash(ch.reservedCash()-(ch.account(m).pending?.cost ?? 0))!==inventory.usdc)) {
+            t.queued=true;throw new Error("Inventory awaiting refresh");
+          }
         }});
     } catch (error) {
       const reason=message(error);

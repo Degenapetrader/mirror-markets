@@ -54,9 +54,18 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     const value = deposits.get(k.toBase58());
     return value ? {collateralDeposited:bn(value),shares:bn(0)} as LpPositionAccount : null;
   };
-  ch.fundingSnapshot=async(keys,destination)=>({markets:keys.map(k=>{
-    const pool=markets.get(k.toBase58())!;ch.observePool(k.toBase58(),pool,poolSlot);return pool;
-  }),lp:await ch.lp(destination)});
+  let swapSnapshots=0;
+  ch.fundingSnapshot=async(keys,destination)=>{
+    if (!destination) {swapSnapshots++;assert.deepEqual(keys,group!.legs.slice(0,group!.legCount));}
+    const pools=await Promise.all(keys.map(k=>client.fetchMarket(k)));
+    if (!destination && resizedPool) {
+      for (const [i,price] of [.58,.31].entries()) {pools[i]={...pools[i]!};setPrice(pools[i]!,price);}
+    }
+    return {markets:pools.map((pool,i)=>{
+      if (!pool) throw new Error("Missing group market");
+      ch.observePool(keys[i].toBase58(),pool,poolSlot);return pool;
+    }),lp:destination ? await ch.lp(destination) : null};
+  };
   ch.account = m => accounts.get(m)!;
   ch.balances = async()=>({yes:0,no:0,usdc:200e6});
   const setPrice = (m:MarketAccount, p:number) => {
@@ -79,10 +88,12 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     const accountBefore=moved ? markets.get(moved) : undefined;
     const previous=accountBefore && {...accountBefore};
     if ((opts.prepareSwap || opts.prepareDepositMemo) && changedPool && accountBefore) setPrice(accountBefore,memo.k==="trade"?memo.ref!:.9);
-    if (opts.prepareSwap && resizedPool && accountBefore) {setPrice(accountBefore,.58); shift=.008;}
+    if (opts.prepareSwap && resizedPool) shift=.008;
     try {
       if (opts.prepareSwap) {
+        const before=swapSnapshots;
         const swap=await opts.prepareSwap();
+        assert.equal(swapSnapshots,before+1);
         if(ageSibling) assert.equal(swap.validUntil,siblingTime+c.staleSecs*1000);
         memo=swap.memo; ixs=swap.ixs; opts={...opts,...swap};
       }
@@ -215,6 +226,24 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
     return maintenanceSend(memo,ixs,opts);
   };
   const beforeRedeem=calls.length;await track(ch,pm,r);assert.equal(redeems,1);assert.equal(calls.length,beforeRedeem);
+  await t.test("maintenance keeps and validates the destination ref while a sibling book is unavailable",async()=>{
+    const own=r.entries[0].pm.token,missing=r.entries[1].pm.token;
+    pm["cache"].delete(missing);
+    pm.price=async token=>{if (token===missing) throw new Error("missing sibling book");return feed(token);};
+    let moveOwn=true,attempts=0;
+    ch.send=async(memo,ixs,opts)=>{
+      if (memo.k==="redeem") {
+        attempts++;assert.equal(memo.ref,Number((.7*rawScale).toFixed(4)));
+        assert.doesNotMatch(memo.why,/normalized target/);
+        if (moveOwn) {const b=pm.cached(own);pm["cache"].set(own,{...b,time:b.time+1});}
+      }
+      return maintenanceSend(memo,ixs,opts);
+    };
+    await track(ch,pm,r);assert.equal(calls.length,beforeRedeem);
+    moveOwn=false;await track(ch,pm,r);
+    assert.equal(attempts,2);assert.deepEqual(calls.slice(beforeRedeem).map(m=>m.k),["redeem"]);
+    pm.price=feed;
+  });
   ch.send=maintenanceSend;ch.balances=maintenanceBalances;
   const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
@@ -241,6 +270,7 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   movedSibling=false; ch.balances=balancesBefore; ageSibling=true; resizedPool=true; await track(ch,pm,r); resizedPool=false; ageSibling=false;
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades+1);
   assert.equal(calls.filter(c=>c.k==="trade").at(-1)!.pool,.58);
+  assert.match(calls.filter(c=>c.k==="trade").at(-1)!.why,/group sum 0\.8900 ->/);
   assert.notEqual(calls.filter(c=>c.k==="trade").at(-1)!.ref,.7);
   await r.status(r.entries.map(e=>e.m),"aligning","interrupted funding");
   const last=r.entries[1].m; deposits.set(last,c.openSeed);

@@ -45,7 +45,16 @@ test("WS endpoint follows verified devnet host rules and URL queries are redacte
   const c=config({}),ch=new Chain(c,Keypair.generate());
   assert.throws(()=>new FastPath(ch,new Polymarket(c),new Registry("",true)).start(),/genesis/);
 });
-for (const outcome of ["confirmed","expired"] as const) test("confirmed push, shared lock, "+outcome+" reconciliation and independent slow decisions",async t=>{
+for (const [outcome,title] of Object.entries({
+  confirmed:"confirmed push, shared lock, confirmed reconciliation and independent slow decisions",
+  expired:"confirmed push, shared lock, expired reconciliation and independent slow decisions",
+  http:"a matching newer confirmed HTTP snapshot re-arms a preparing push decision",
+  gamma:"a push notice waits for Gamma validation and resumes on the verified open result",
+  amount:"a changed outcome balance rejects the reserved inventory swap and resizes it",
+  age:"inventory expiring after reservation requires fresh sizing",
+  slot:"inventory below the updated confirmation slot rejects the reserved swap",
+  cash:"a changed wallet balance rejects the reserved paid swap and resizes it"
+})) test(title,async t=>{
   const dir=await mkdtemp(join(root,"keeper","test-push-")),file=join(dir,"journal.json");
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({}),ch=new Chain(c,Keypair.generate(),file),pm=new Polymarket(c),r=new Registry("",true);
@@ -101,6 +110,51 @@ for (const outcome of ["confirmed","expired"] as const) test("confirmed push, sh
   ch.onBalances!(m,{yes:0,no:0,usdc:25e6},10);ch.onBalances!(m,{yes:1,no:1,usdc:0},9);
   assert.equal(feed["tracked"].get(m)!.inventory!.yes,0);assert.equal(feed["cash"]!.usdc,25e6);
   const sends:Transaction[]=[];
+  if (outcome!=="confirmed" && outcome!=="expired") {
+    clearInterval(feed["timer"]);
+    const tracked=feed["tracked"].get(m)!,send=ch.send.bind(ch);
+    ch.rpc.sendRawTransaction=async bytes=>{sends.push(Transaction.from(bytes));return ch.account(m).pending!.signature;};
+    if (outcome==="gamma") {
+      assert.ok(tracked.openAt);
+      let reply!:(value:Response)=>void;
+      t.mock.method(globalThis,"fetch",()=>new Promise<Response>(resolve=>{reply=resolve;}));
+      const validating=pm.market("fixture");notice(80);
+      assert.equal(tracked.queued,true);assert.equal(sends.length,0);
+      reply(Response.json({slug:"fixture",question:"Fixture?",conditionId:"cond",outcomes:["Yes","No"],
+        clobTokenIds:[token,"102"],closed:false,endDate:new Date((now+10000)*1000)}));
+      await validating;
+    } else {
+      let checks=0,requiredSlot=10;
+      ch.confirmationSlot=()=>requiredSlot;
+      const balances={yes:0,no:outcome==="cash" ? 0 : 200000,usdc:25e6};
+      ch.onBalances!(m,balances,10);
+      ch.send=(memo,ixs,opts)=>send(memo,ixs,{...opts,beforeSubmit:async()=>{
+        if (++checks!==1) return;
+        assert.ok(ch.account(m).pending);
+        if (outcome==="http") {
+          ch.rpc.getAccountInfoAndContext=async()=>({context:{slot:81},value:{owner:ch.client.programId,
+            data:Buffer.from(data,"base64"),lamports:1,executable:false}});
+          await ch.market(key);
+        } else if (outcome==="slot") requiredSlot++;
+        else if (outcome==="age") tracked.inventory!.at-=c.staleSecs*1000+1;
+        else {
+          if (outcome==="amount") balances.no=100000;else balances.usdc=100000;
+          ch.onBalances!(m,balances,10);
+        }
+      }});
+      notice(80);await until(()=>checks===1 && !ch.sending.has(m));
+      assert.equal(tracked.queued,true);assert.equal(sends.length,0);assert.equal(ch.account(m).pending,undefined);
+      if (outcome==="http") assert.equal(ch["contexts"].get(tracked.latest!.pool)?.slot,81);
+      ch.onBalances!(m,balances,requiredSlot);
+    }
+    await until(()=>sends.length===1 && !ch.sending.has(m));
+    assert.equal(ch.account(m).pending!.fast!.triggerSlot,80);
+    if (outcome==="amount" || outcome==="cash") {
+      const ix=sends[0].instructions.at(-2)!;
+      assert.equal(Number(ix.data.readBigUInt64LE(ix.data.length-16)),100000);
+    }
+    return;
+  }
   if (outcome==="confirmed") {
     const longPool={...pool,endTs:bn(now+86400)};
     const reads=[t.mock.method(ch,"freeCash",async()=>c.reserve+c.topupChunk),t.mock.method(ch,"market",async()=>longPool),
@@ -307,6 +361,13 @@ test("only standalone tracking markets subscribe and confirmed HTTP quotes proce
   feed["disconnect"]();feed["connect"]();feed["socket"]!.emit("open");
   assert.deepEqual(requests,[r.entries[0].m,r.entries[1].m,r.entries[0].m]);
   const active=feed["socket"];await r.status([r.entries[2].m],"aligning","group update");assert.equal(feed["socket"],active);
+  await t.test("losing an active subscription invalidates prepared quotes even at the same HTTP slot and fingerprint",async()=>{
+    active!.emit("message",Buffer.from(JSON.stringify({id:1,result:42})),false);
+    const check=async()=>ch.quoteCheck(pm,[r.entries[0]],null,[(await ch.market(keys[0]))!]);
+    const before=await check();assert.doesNotThrow(before);
+    active!.emit("close");assert.throws(before,/current snapshot/);
+    assert.doesNotThrow(await check());assert.throws(before,/current snapshot/);
+  });
   await r.status([r.entries[0].m],"manual","standalone update");assert.notEqual(feed["socket"],active);
   feed["socket"]!.emit("open");assert.equal(requests.length,3);
 });

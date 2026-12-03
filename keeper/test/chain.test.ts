@@ -474,6 +474,19 @@ test("funding reads every group market and the destination LP in one pinned RPC 
   const snapshot=await ch.fundingSnapshot(legs,dest);
   assert.equal(requests,1);assert.equal(snapshot.markets.length,2);assert.ok(snapshot.lp);
 });
+test("group swaps read only their contributing markets in one confirmed context",async t=>{
+  const {ch,m}=await setup(t),legs=[m,ch.client.marketPda(2)];
+  ch.confirmationSlot=(...markets)=>{assert.deepEqual(markets,legs.map(k=>k.toBase58()));return 72;};
+  let requests=0;
+  ch.rpc.getMultipleAccountsInfoAndContext=async(keys,options)=>{
+    requests++;assert.deepEqual(keys,legs);assert.deepEqual(options,{commitment:"confirmed",minContextSlot:72});
+    return {context:{slot:73},value:keys.map((_,i)=>({owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([i])}))};
+  };
+  t.mock.method(ch.client.program.coder.accounts,"decode",()=>({authority:ch.signer,collateralMint:ch.client.collateralMint}));
+  const snapshot=await ch.fundingSnapshot(legs);
+  assert.equal(requests,1);assert.equal(snapshot.lp,null);
+  assert.deepEqual(snapshot.markets.map(m=>ch["contexts"].get(m)?.slot),[73,73]);
+});
 test("a same-slot HTTP conflict on a sibling invalidates the funding quote until a newer snapshot",async t=>{
   const {ch,c,m}=await setup(t),sibling=ch.client.marketPda(2),keys=[m,sibling],pm=new Polymarket(c);
   const entries=keys.map(key=>({v:1,k:"mirror",m:key.toBase58(),g:ch.client.groupPda(1).toBase58(),

@@ -27,26 +27,34 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
     try {
       const totals:number[]=[];
       const pools:MarketAccount[]=[];
+      async function fundable(e:Entry,pool:MarketAccount) {
+        const price=marketState(pool).price;
+        return !await ch.depositBlocked(e.m,price) && depositPriceInBand(price);
+      }
       for (const [i,e] of legs.entries()) {
         await ch.ready(e.m,true);
         const pool=await ch.loopMarket(keys[i]);
         if (!pool) throw new Error("Missing top-up pool");
         pools.push(pool);
-        const price=marketState(pool).price;
-        if (await ch.depositBlocked(e.m,price) || !depositPriceInBand(price)) {totals.push(Infinity);continue;}
+        if (!await fundable(e,pool)) {totals.push(Infinity);continue;}
         totals.push((await ch.loopLp(keys[i]))?.collateralDeposited.toNumber() ?? 0);
       }
-      const least=Math.min(...totals);
-      if (!Number.isFinite(least)) continue;
-      const i=totals.indexOf(least), e=legs[i], market=keys[i];
-      const tied=legs.filter((_,j)=>totals[j]===least);
-      const room=Math.min(...tied.map(leg=>c.maxExposure-ch.account(leg.m).exposure));
-      const next=Math.min(c.targetLiquidity,...totals.filter(n=>n>least));
-      const amount=Math.min(next-least,c.topupChunk,room,Math.floor((cash-c.reserve)/tied.length));
-      if (amount<1000) continue;
+      function select(deposits:number[],freeCash:number) {
+        const least=Math.min(...deposits);
+        if (!Number.isFinite(least)) return null;
+        const i=deposits.indexOf(least),tied=deposits.filter(n=>n===least).length;
+        const rooms=legs.map(leg=>c.maxExposure-ch.account(leg.m).exposure);
+        const eligible=deposits.map((n,j)=>c.targetLiquidity-n>=1000 && rooms[j]>=1000);
+        const next=Math.min(c.targetLiquidity,...deposits.filter(n=>n>least));
+        const room=Math.min(...rooms.filter((_,j)=>deposits[j]===least));
+        const amount=Math.min(next-least,c.topupChunk,room,Math.floor((freeCash-c.reserve)/tied));
+        return amount>=1000 ? {i,least,amount,eligible} : null;
+      }
+      const choice=select(totals,cash);
+      if (!choice) continue;
+      const {i,least,amount}=choice,e=legs[i],market=keys[i];
       let validUntil:number|undefined, price:number, finalCheck:()=>undefined;
-      async function check(markets:MarketAccount[],deposited:number) {
-        if (deposited!==least) throw new Error("Keeper LP deposit changed");
+      async function check(markets:MarketAccount[]) {
         validUntil=Math.min(...markets.map(m=>(m.endTs.toNumber()-6*3600)*1000));
         const states=markets.map(m=>marketState(m));
         price=states[i].price;
@@ -65,13 +73,20 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
         const why=e.g ? "top up liquidity, normalized target "+(books[i].mid/sum).toFixed(4) : "top up liquidity";
         return action("deposit",e.m,why,books[i].mid,states[i].price,states[i].price);
       }
-      const memo=await check(pools,least);
+      const memo=await check(pools);
       const ix=await ch.client.ix.depositLiquidity({signer:ch.signer,market,amount});
       submitting=true;
       await ch.send(memo,[ix],{cost:amount,keepCash:c.reserve,expectedDeposit:least+amount,followupPrice:()=>price,validUntil,finalCheck:()=>finalCheck(),prepareDepositMemo:async()=>{
-        if (await ch.freeCash()-c.reserve<amount*tied.length) throw new Error("Top-up reserve unavailable");
-        const snapshot=await ch.fundingSnapshot(keys,market);
-        return check(snapshot.markets,snapshot.lp?.collateralDeposited.toNumber() ?? 0);
+        if (legs.some(leg=>registry.entries.find(entry=>entry.m===leg.m)?.status!=="tracking"))
+          throw new Error("Top-up leg is no longer tracking");
+        const {markets,positions}=await ch.liquiditySnapshot(keys);
+        const deposits:number[]=await Promise.all(legs.map(async(leg,j)=>await fundable(leg,markets[j]) ?
+          positions[j]?.collateralDeposited.toNumber() ?? 0 : Infinity));
+        const final=select(deposits,await ch.freeCash());
+        if (!final || final.i!==i || final.least!==least || final.amount<amount ||
+            deposits.some((n,j)=>final.eligible[j]!==choice.eligible[j] || (n===least)!==(totals[j]===least)))
+          throw new Error("Top-up eligibility or selection changed");
+        return check(markets);
       }});
       return;
     } catch (error) {

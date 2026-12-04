@@ -163,7 +163,7 @@ for (const [outcome,title] of Object.entries({
   if (outcome==="confirmed") {
     const longPool={...pool,endTs:bn(now+86400)};
     const reads=[t.mock.method(ch,"freeCash",async()=>c.reserve+c.topupChunk),t.mock.method(ch,"market",async()=>longPool),
-      t.mock.method(ch,"lp",async()=>null),t.mock.method(ch,"fundingSnapshot",async()=>({markets:[longPool],lp:null}))];
+      t.mock.method(ch,"lp",async()=>null),t.mock.method(ch,"liquiditySnapshot",async()=>({markets:[longPool],positions:[null]}))];
     let closed=true;
     const fetch=t.mock.method(globalThis,"fetch",async()=>Response.json({slug:"fixture",question:"Fixture?",
       conditionId:closed?"cond":"wrong",outcomes:["Yes","No"],clobTokenIds:[token,"102"],closed,endDate:new Date((now+86400)*1000)}));
@@ -174,8 +174,8 @@ for (const [outcome,title] of Object.entries({
     fetch.mock.restore();feed.source(m,true);book(.5);
     const source=t.mock.method(pm,"market",async()=>({closed:false,token,cond:"cond"}));
     const usable=t.mock.method(pm,"usable",async()=>pm.cached(token));
-    const snapshot=t.mock.method(ch,"fundingSnapshot",async()=>{
-      ch.observePool(m,longPool,40);return {markets:[longPool],lp:null};
+    const snapshot=t.mock.method(ch,"liquiditySnapshot",async()=>{
+      ch.observePool(m,longPool,40);return {markets:[longPool],positions:[null]};
     });
     let simulations=0;
     ch.rpc.simulateTransaction=async()=>{

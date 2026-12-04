@@ -248,6 +248,13 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   const trackingTrades=calls.filter(c=>c.k==="trade").length; await track(ch,pm,r);
   assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
   setPrice(markets.get(r.entries[0].m)!,.6);
+  const previewBalances=ch.loopBalances,confirmedBalances=ch.balances;
+  ch.loopBalances=async()=>({yes:0,no:50e6,usdc:200e6});
+  let freshInventory=0;
+  ch.balances=async()=>{freshInventory++;return {yes:0,no:0,usdc:0};};
+  await track(ch,pm,r);
+  assert.ok(freshInventory>0);assert.equal(calls.filter(c=>c.k==="trade").length,trackingTrades);
+  ch.loopBalances=previewBalances;ch.balances=confirmedBalances;
   // The sibling already returned its REST result when a newer WS timestamp arrives at the same midpoint.
   const usable=pm.usable.bind(pm);
   pm.usable=async token=>{

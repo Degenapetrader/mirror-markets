@@ -2,6 +2,8 @@ import WebSocket from "ws";
 import type { Config } from "./config.ts";
 import { log } from "./chain.ts";
 
+class RequestFailed extends Error {}
+
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected JSON object");
   return value as Record<string, unknown>;
@@ -27,12 +29,13 @@ export function parseMarket(raw: unknown) {
   if (!Number.isFinite(end) || typeof m.closed !== "boolean") throw new Error("Invalid market timing/status");
   let prices: unknown[];
   try { prices=list(m.outcomePrices ?? []); } catch { prices=[]; }
-  return { slug: str(m.slug), question: str(m.question), cond: str(m.conditionId), end,
+  const slug=str(m.slug),question=m.question===null ? slug : str(m.question);
+  return { slug, question, cond: str(m.conditionId), end,
     outcomes, tokens, yes, token: tokens[yes], closed: m.closed, prices,
     uma: m.umaResolutionStatus,
     negRisk: m.negRisk === true,
     events: list(m.events ?? []).map(e => str(object(e).slug)),
-    label: typeof m.groupItemTitle === "string" && m.groupItemTitle ? m.groupItemTitle : str(m.question) };
+    label: typeof m.groupItemTitle === "string" && m.groupItemTitle ? m.groupItemTitle : question };
 }
 export type PMMarket = ReturnType<typeof parseMarket>;
 function exactSide(m:PMMarket) {
@@ -179,8 +182,8 @@ export class Polymarket {
   private async get(url: string,timeoutMs=Math.ceil(this.c.loopSecs*1000)) {
     const host=new URL(url).host;
     const r = await fetch(url, {signal: AbortSignal.timeout(timeoutMs), redirect: "error"})
-      .catch(()=>{throw new Error(host);});
-    if (!r.ok) throw new Error(host+" HTTP "+r.status);
+      .catch(()=>{throw new RequestFailed(host);});
+    if (!r.ok) throw new RequestFailed(host+" HTTP "+r.status);
     return r.json().catch(()=>{throw new Error(host+" HTTP "+r.status);});
   }
   async market(slug: string) {
@@ -197,12 +200,15 @@ export class Polymarket {
     if (!market) {
       try { market=await this.market(slug); }
       catch (error) {
-        log("settlement_source_error",{slug,source:"Gamma",reason:String(error)});
-        if (error instanceof Error && error.message==="Gamma market slug mismatch") return null;
+        log("settlement_source_error",{slug,source:"Gamma",reason:error instanceof RequestFailed ? error.message : "Invalid Gamma market response"});
+        if (!(error instanceof RequestFailed)) return null;
       }
     }
     if (market && (market.slug!==slug || market.cond!==cond || market.token!==token)) {
       log("skip",{slug,reason:"Gamma settlement identity differs from registry"});return null;
+    }
+    if (market?.uma!=null && market.uma!=="" && market.uma!=="resolved") {
+      log("skip",{slug,reason:"Waiting for UMA resolution"});return null;
     }
     const gamma=market ? resolution(market) : null;
     let raw:unknown;
@@ -221,7 +227,7 @@ export class Polymarket {
           (side && (gamma==="manual" || (reported && side!==reported))))) {
         log("skip",{slug,reason:"Gamma and CLOB settlement results disagree"});return null;
       }
-      return side ?? gamma;
+      return market?.uma==="resolved" ? gamma : side;
     } catch {log("skip",{slug,reason:"Invalid CLOB settlement data"});return null;}
   }
   async event(slug: string) {

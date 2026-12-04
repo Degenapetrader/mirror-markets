@@ -679,6 +679,13 @@ test("funding reads every group market and the destination LP in one pinned RPC 
   });
   const snapshot=await ch.fundingSnapshot(legs,dest);
   assert.equal(requests,1);assert.equal(snapshot.markets.length,2);assert.ok(snapshot.lp);
+  ch.rpc.getMultipleAccountsInfoAndContext=async(keys,options)=>{
+    requests++;assert.deepEqual(keys,[...legs,...legs.map(key=>ch.client.lpPosition(key,ch.signer))]);
+    assert.deepEqual(options,{minContextSlot:72,commitment:"confirmed"});
+    return {context:{slot:74},value:keys.map((_,i)=>({owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([Math.min(i,2)])}))};
+  };
+  const final=await ch.liquiditySnapshot(legs);assert.equal(requests,2);assert.equal(final.positions.length,2);
+  assert.ok(final.positions.every(Boolean));assert.deepEqual(final.markets.map(m=>ch["contexts"].get(m)?.slot),[74,74]);
 });
 test("a loop batches tracked pools, LPs and keeper token accounts at confirmed slots and rejects stale snapshots",async t=>{
   const {ch,buy,c}=await setup(t),pm=new Polymarket(c);

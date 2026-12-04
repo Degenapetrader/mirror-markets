@@ -591,11 +591,16 @@ export class Chain {
     return batch ? batch.balances() : this.balances(key,this.walletSlot() || undefined);
   }
   async fundingSnapshot(keys:PublicKey[],destination?:PublicKey) {
-    const accounts=destination ? [...keys,this.client.lpPosition(destination,this.signer)] : keys;
+    const {markets,positions}=await this.liquiditySnapshot(keys,destination ? [destination] : []);
+    return {markets,lp:positions[0] ?? null};
+  }
+  async liquiditySnapshot(keys:PublicKey[],positionKeys=keys) {
+    const accounts=[...keys,...positionKeys.map(k=>this.client.lpPosition(k,this.signer))];
     const contexts=keys.map(k=>this.poolContext(k.toBase58()));
     const reply=await this.rpc.getMultipleAccountsInfoAndContext(accounts,{commitment:"confirmed",
       minContextSlot:this.confirmationSlot(...keys.map(k=>k.toBase58()))});
     const infos=reply.value;
+    if (infos.length!==accounts.length) throw new Error("Incomplete funding snapshot");
     const current=keys.map((key,i)=>{
       contexts[i].slot=reply.context.slot;
       const hash=poolHash(infos[i]?.data);contexts[i].hash=hash;
@@ -609,7 +614,7 @@ export class Chain {
       if (current[i]) this.onMarket?.(key.toBase58(),m,reply.context.slot);
       return m;
     });
-    return {markets,lp:destination ? this.decode<LpPositionAccount>("lpPosition",infos[keys.length]) : null};
+    return {markets,positions:infos.slice(keys.length).map(info=>this.decode<LpPositionAccount>("lpPosition",info))};
   }
   async group(key: PublicKey, minContextSlot=this.confirmationSlot(key.toBase58())) {
     const g = minContextSlot ? await this.pinned<GroupMarketAccount>("groupMarket",key,minContextSlot) : await this.client.fetchGroup(key);

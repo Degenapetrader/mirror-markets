@@ -69,7 +69,7 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
     endTs:{toNumber:()=>end},lastAccrualTs:{toNumber:()=>end-86400},lZero:1n<<48n,reserveYes:index(k.toBase58())===extremeLeg ? 1000n<<48n : 0n,reserveNo:0n,
     resolved:false,winningSide:0} as unknown as MarketAccount);
   ch.market=async k=>pool(k);
-  ch.fundingSnapshot=async(markets,dest)=>({markets:markets.map(pool),lp:dest ? await ch.lp(dest) : null});
+  ch.liquiditySnapshot=async keys=>({markets:keys.map(pool),positions:await Promise.all(keys.map(key=>ch.lp(key)))});
   pm.market=async slug=>parseMarket({slug,question:slug,conditionId:slug,clobTokenIds:[slug,"other"],outcomes:["Yes","No"],
     closed:false,endDate:new Date(end*1000).toISOString()});
   pm.price=async token=>{
@@ -97,4 +97,20 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
   let sourceReads=0;pm.market=async slug=>{sourceReads++;return source(slug);};
   await topUp(ch,pm,registry);assert.equal(actions.length,afterEligible);assert.equal(sourceReads,0);
   extremeLeg=-1;await topUp(ch,pm,registry);assert.equal(actions.length,afterEligible+1);assert.equal(actions.at(-1),"leg-b");
+  registry.entries=registry.entries.slice(0,2);
+  const send=ch.send;
+  for (const change of ["newly eligible sibling","blocked sibling","new least-funded sibling","smaller funding gap"]) {
+    totals[0]=100e6;totals[1]=180e6;blockedLeg=change==="newly eligible sibling" ? 1 : -1;
+    let prepares=0;
+    ch.send=async(...args)=>{
+      prepares++;
+      if (change==="newly eligible sibling") blockedLeg=-1;
+      if (change==="blocked sibling") blockedLeg=1;
+      if (change==="new least-funded sibling") totals[1]=90e6;
+      if (change==="smaller funding gap") totals[1]=110e6;
+      return send(...args);
+    };
+    const before:number=actions.length;await topUp(ch,pm,registry);
+    assert.equal(prepares,1,change);assert.equal(actions.length,before,change);
+  }
 });

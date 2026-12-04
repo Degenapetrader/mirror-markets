@@ -72,21 +72,30 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
         claimSlot = await ch.send(memo,[...ch.atas(key),await client.ix.claimLpResiduals({signer,market:key})],{finalCheck});
       }
     }
-    const b = claimSlot===undefined ? await ch.loopBalances(key) : await ch.balances(key,claimSlot);
-    if (claimSlot!==undefined && (m.resolved ? !waiting && (b.yes || b.no) : Math.min(b.yes,b.no)>=1e6)) m=await pool(key);
-    if (m.resolved) {
-      if (waiting) return;
-      if (b.yes || b.no) {
-        const {memo,finalCheck}=packet("claim","redeem settled outcomes");
-        await ch.send(memo,[...ch.atas(key),await client.ix.claimWinnings({signer,market:key})],
-          {cost:-(m.winningSide===1 ? b.yes : b.no),finalCheck});
+    if (m.resolved && !waiting && claimSlot!==undefined) m=await pool(key);
+    if (!m.resolved) {
+      const b=claimSlot===undefined ? await ch.loopBalances(key) : await ch.balances(key,claimSlot);
+      const amount=Math.min(b.yes,b.no);
+      if (amount<1e6) return;
+      if (claimSlot!==undefined) m=await pool(key);
+      if (!m.resolved) {
+        const {memo,finalCheck}=packet("redeem","redeem matched YES and NO");
+        await ch.send(memo,[...ch.atas(key),await client.ix.redeemPair({signer,market:key,amount})],{cost:-amount,finalCheck});
+        return;
       }
-      if (!c.dry) await registry.status([e.m],"settled","settlement and claims confirmed");
-    } else if (Math.min(b.yes,b.no) >= 1e6) {
-      const amount = Math.min(b.yes,b.no);
-      const {memo,finalCheck}=packet("redeem","redeem matched YES and NO");
-      await ch.send(memo,[...ch.atas(key),await client.ix.redeemPair({signer,market:key,amount})],{cost:-amount,finalCheck});
     }
+    if (waiting) return;
+    const minSlot=Math.max(claimSlot ?? 0,ch.confirmationSlot(e.m),ch.poolContext(e.m).slot);
+    const b=await ch.balances(key,minSlot || undefined);
+    if (b.yes || b.no) {
+      const {memo,finalCheck}=packet("claim","redeem settled outcomes");
+      const slot=await ch.send(memo,[...ch.atas(key),await client.ix.claimWinnings({signer,market:key})],
+        {cost:-(m.winningSide===1 ? b.yes : b.no),finalCheck});
+      if (c.dry) return;
+      const remaining=await ch.balances(key,Math.max(minSlot,slot ?? 0));
+      if (remaining.yes || remaining.no) return;
+    }
+    if (!c.dry) await registry.status([e.m],"settled","settlement and claims confirmed");
   }
   async function fresh(e: Entry, quoted: Price) {
     const latest = await pm.usable(e.pm.token);
@@ -98,9 +107,10 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     if (current.some((p,i)=>p.bid!==quoted[i].bid || p.ask!==quoted[i].ask || p.mid!==quoted[i].mid ||
       p.time!==quoted[i].time || quality(quoted[i],c) || quality(p,c))) throw new Error("Contributing book changed before submission");
   }
-  async function sized(e:Entry,m:MarketAccount,ref:number,aligning:boolean,correction=false,total?:number) {
+  async function sized(e:Entry,m:MarketAccount,ref:number,aligning:boolean,correction=false,total?:number,preparing=false) {
     const key = new PublicKey(e.m), budget = ch.account(e.m);
-    const inv = {...await ch.loopBalances(key), exposure:budget.exposure};
+    const balances=preparing ? await ch.balances(key,Math.max(ch.walletSlot(),ch.poolContext(e.m).slot)) : await ch.loopBalances(key);
+    const inv = {...balances, exposure:budget.exposure};
     if (fast) inv.usdc=Math.max(0,inv.usdc-ch.reservedCash());
     if (!ch.canSpend) inv.usdc=0;
     const deposited = aligning ? (await ch.loopLp(key))?.collateralDeposited.toNumber() : 0;
@@ -125,7 +135,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       const latest=group?.price ?? await pm.usable(e.pm.token);
       const current=group?.market ?? await ch.market(key);
       if (!current) throw new Error("Market missing before swap");
-      const {trade:t,reason}=await sized(e,current,latest.mid,aligning,correction,group?.sum);
+      const {trade:t,reason}=await sized(e,current,latest.mid,aligning,correction,group?.sum,true);
       if (!t) throw new Error(reason);
       const rejection=quality(latest,c);
       if (rejection) throw new Error(rejection);
@@ -315,12 +325,12 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       const total=sum();
       return total!==undefined && individual(prices) && Math.abs(total-1)*100<=c.band+0.5;
     }
-    async function bestCorrection(prices:Price[]) {
+    async function bestCorrection(prices:Price[],preparing=false) {
       const total=sum();
       if (total===undefined || Math.abs(total-1)*100<=c.band+0.5 || (aligning && !individual(prices))) return -1;
       let best=-1, improvement=0;
       for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
-        const t=(await sized(e,markets[i]!,prices[i].mid,aligning,true,total)).trade;
+        const t=(await sized(e,markets[i]!,prices[i].mid,aligning,true,total,preparing)).trade;
         if (!t) return;
         const gain=Math.abs(total-1)-Math.abs(total-1+t.quote.priceAfter-t.pool);
         if (gain>improvement) {best=i; improvement=gain;}
@@ -330,7 +340,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     if (!aligning || !fundingGate(refs.targets)) {
       const best=await bestCorrection(refs.targets);
       if (best>=0) await trade(legs[best],markets[best]!,refs.targets[best],aligning,sum(),forLeg(best,async latest=>{
-        if (await bestCorrection(latest.targets)!==best) throw new Error("Group correction changed before submission");
+        if (await bestCorrection(latest.targets,true)!==best) throw new Error("Group correction changed before submission");
       }),true);
       if (aligning) log("aligning",{g,reason:"individual or aggregate gap outside funding band"});
       return;

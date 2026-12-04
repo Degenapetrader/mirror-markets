@@ -54,9 +54,22 @@ test("slow claims and redeems validate the signed pool and book and can proceed 
   residual=2e6;change="none";pm["cache"].delete("1");await track(ch,pm,r);
   assert.deepEqual(sent.map(v=>[v.k,v.ref]),[["claim",null],["redeem",null]]);
   assert.equal(ch.account(m).exposure,2e6);
-  residual=0;resolved=true;slot++;change="pool";await track(ch,pm,r);
+  residual=0;resolved=true;slot++;change="pool";
+  ch.loopBalances=async()=>({yes:0,no:0,usdc:0}); // The loop saw no winnings before they reached the wallet.
+  let winnings=700_000,receivedDuringClaim=200_000;
+  ch.balances=async(_,minSlot)=>{
+    assert.ok(minSlot!==undefined && minSlot>=ch.confirmationSlot(m));
+    return {yes:winnings,no:0,usdc:0};
+  };
+  const broadcast=ch.rpc.sendRawTransaction;
+  ch.rpc.sendRawTransaction=async(...args)=>{
+    const signature=await broadcast(...args);winnings=receivedDuringClaim;receivedDuringClaim=0;return signature;
+  };
+  await track(ch,pm,r);
   assert.equal(sent.length,2);assert.equal(r.entries[0].status,"tracking");
   change="none";await track(ch,pm,r);assert.deepEqual([sent.at(-1)?.k,sent.at(-1)?.ref],["claim",1]);
+  assert.equal(ch.account(m).exposure,1_300_000);assert.equal(r.entries[0].status,"tracking");
+  await track(ch,pm,r);assert.equal(ch.account(m).exposure,1_100_000);
   assert.equal(r.entries[0].status,"settled");await ch.drain();
 });
 test("closed ambiguous binary goes manual, exact final binary settles, claims residuals then winnings",async t=>{

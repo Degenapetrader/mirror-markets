@@ -309,11 +309,18 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   const header = await ch.group(new PublicKey(r.entries[0].g!));
   header!.endTs = bn(Math.floor(Date.now()/1000)-1);
   for(const [i,m] of gamma.entries()){ m.closed=true; m.prices=i?["0","1"]:["1","0"]; m.uma="disputed"; }
+  let clobFinal=false;
+  t.mock.method(globalThis,"fetch",async(url:string)=>{
+    const i=gamma.findIndex(m=>url==="https://clob.polymarket.com/markets/"+m.cond);
+    assert.ok(i>=0);
+    return Response.json({condition_id:gamma[i].cond,closed:true,tokens:[
+      {token_id:gamma[i].token,winner:clobFinal && i===0},{token_id:"9",winner:clobFinal && i!==0}]});
+  });
   ch.balances=async()=>({yes:1e6,no:1e6,usdc:0});
   const beforeWait=calls.length; await track(ch,pm,r);
   assert.deepEqual(calls.slice(beforeWait).map(m=>m.k),["redeem","redeem"]);
   assert.deepEqual(r.entries.map(e=>e.status),["tracking","tracking"]); ch.balances=oldBalances;
-  gamma.forEach(m=>{m.uma="resolved";});
+  gamma.forEach(m=>{m.uma=undefined;});clobFinal=true;
   let slot=0, checked=false;
   ch.ready=async m=>{if(m===r.entries[0].m) slot=77;};
   ch.confirmationSlot=(...keys)=>keys.includes(r.entries[0].g!)?slot:0;

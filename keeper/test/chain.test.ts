@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRequire } from "node:module";
-import { Connection, Keypair, SendTransactionError, Transaction } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey, SendTransactionError, Transaction } from "@solana/web3.js";
+import { AccountLayout, TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import type { LpPositionAccount } from "@pm-amm/sdk";
 import { Chain } from "../src/chain.ts";
 import { action } from "../src/memo.ts";
@@ -297,6 +298,7 @@ test("ambiguous send reserves the spend across restart until confirmed, without 
 });
 test("explicit history unavailability after finalized expiry consumes the reservation conservatively",async t=>{
   const {ch,buy,ixs}=await setup(t);
+  t.mock.timers.enable({apis:["Date"],now:Date.now()});
   ch.rpc.sendRawTransaction=async()=>{throw new Error("submission timeout");};
   let height=100,code=-32011,detail="Transaction history is not available from this node";
   ch.rpc.getEpochInfo=async commitment=>{
@@ -316,6 +318,7 @@ test("explicit history unavailability after finalized expiry consumes the reserv
   height++;code=429;detail="rate limited";
   await assert.rejects(ch.ready(buy.m),/429/);assert.equal(ch.reservedCash(),100);
   code=-32011;detail="unavailable";
+  t.mock.timers.tick(ch.c.loopSecs*1000);
   await ch.ready(buy.m);await ch.ready(buy.m);
   assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).pending,undefined);
   assert.equal(ch.account(buy.m).exposure,100);assert.equal(ch.account(buy.m).alignedSpend,100);
@@ -676,6 +679,70 @@ test("funding reads every group market and the destination LP in one pinned RPC 
   });
   const snapshot=await ch.fundingSnapshot(legs,dest);
   assert.equal(requests,1);assert.equal(snapshot.markets.length,2);assert.ok(snapshot.lp);
+});
+test("a loop batches tracked pools, LPs and keeper token accounts at confirmed slots and rejects stale snapshots",async t=>{
+  const {ch,buy,c}=await setup(t),pm=new Polymarket(c);
+  ch.account(buy.m).confirmedSlot=70;
+  const keys=Array.from({length:26},(_,i)=>ch.client.marketPda(i+1));
+  const entries=keys.map((key,i)=>({v:1,k:"mirror",m:key.toBase58(),label:"test",g:null,
+    status:i===25?"settled":i===24?"aligning":"tracking",pm:{token:"t",cond:"c",slug:"s"}} as const));
+  const poolInfo={owner:ch.client.programId,executable:false,lamports:1,data:Buffer.from([1])};
+  const infos=new Map<string,typeof poolInfo>();
+  function token(mint:PublicKey,amount:number) {
+    const data=Buffer.alloc(AccountLayout.span),zero=PublicKey.default;
+    AccountLayout.encode({mint,owner:ch.signer,amount:BigInt(amount),state:1,isNativeOption:0,isNative:0n,
+      delegateOption:0,delegate:zero,delegatedAmount:0n,closeAuthorityOption:0,closeAuthority:zero},data);
+    infos.set(getAssociatedTokenAddressSync(mint,ch.signer).toBase58(),{...poolInfo,owner:TOKEN_PROGRAM_ID,data});
+  }
+  token(ch.client.collateralMint,1234);
+  for (const [i,key] of keys.entries()) {
+    infos.set(key.toBase58(),poolInfo);token(ch.client.yesMint(key),i+1);token(ch.client.noMint(key),i+2);
+  }
+  t.mock.method(ch.client.program.coder.accounts,"decode",()=>({authority:ch.signer,collateralMint:ch.client.collateralMint}));
+  const seen=new Set<string>();let calls=0;
+  ch.rpc.getMultipleAccountsInfoAndContext=async(request,opts)=>{
+    calls++;assert.ok(request.length<=100);assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:70});
+    request.forEach(k=>seen.add(k.toBase58()));
+    return {context:{slot:70+calls},value:request.map(k=>infos.get(k.toBase58()) ?? null)};
+  };
+  await ch.batchTracked(entries);
+  for (const [i,key] of keys.slice(0,-1).entries()) {
+    assert.ok(seen.has(ch.client.lpPosition(key,ch.signer).toBase58()));
+    assert.equal(await ch.loopLp(key),null);
+    assert.deepEqual(await ch.loopBalances(key),{yes:i+1,no:i+2,usdc:1234});
+    const market=await ch.loopMarket(key);assert.ok(market);
+    assert.doesNotThrow(ch.quoteCheck(pm,[entries[i]],null,[market]));
+  }
+  assert.equal(calls,2);assert.equal(seen.has(entries[25].m),false);
+  const old=ch.quoteCheck(pm,[entries[0]],null,[(await ch.loopMarket(keys[0]))!]);
+  ch.account(buy.m).confirmedSlot=75;assert.throws(old,/current snapshot/);
+  ch.rpc.getAccountInfoAndContext=async(_,opts)=>{
+    assert.deepEqual(opts,{commitment:"confirmed",minContextSlot:75});
+    return {context:{slot:75},value:poolInfo};
+  };
+  assert.doesNotThrow(ch.quoteCheck(pm,[entries[0]],null,[(await ch.loopMarket(keys[0]))!]));
+  ch.balances=async(_,slot)=>{assert.equal(slot,75);return {yes:5,no:6,usdc:800};};
+  assert.equal((await ch.loopBalances(keys[0])).usdc,800);
+});
+test("429 closes the shared RPC bucket until Retry-After and admits a single recovery request",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:Date.UTC(2026,11,4)});
+  for (const format of ["seconds","date"]) {
+    const {ch}=await setup(t);let calls=0,release!:()=>void,started!:()=>void;
+    const gate=new Promise<void>(r=>{release=r;}),probe=new Promise<void>(r=>{started=r;});
+    t.mock.method(globalThis,"fetch",async(_:unknown,init:RequestInit)=>{
+      const req=JSON.parse(init.body as string);
+      if (++calls===1) return new Response(null,{status:429,headers:{
+        "Retry-After":format==="seconds" ? "4" : new Date(Date.now()+4000).toUTCString()}});
+      if (calls===2) {started();await gate;}
+      return Response.json({jsonrpc:"2.0",id:req.id,result:88});
+    });
+    await assert.rejects(ch.rpc.getSlot(),/429/);t.mock.timers.tick(3999);
+    await assert.rejects(ch.rpc.getGenesisHash(),/429/);assert.equal(ch.rpcCalls,1);
+    t.mock.timers.tick(1);
+    const first=ch.rpc.getSlot();await probe;
+    await assert.rejects(ch.rpc.getGenesisHash(),/429/);assert.equal(calls,2);
+    release();assert.equal(await first,88);assert.equal(await ch.rpc.getSlot(),88);assert.equal(ch.rpcCalls,3);
+  }
 });
 test("group swaps read only their contributing markets in one confirmed context",async t=>{
   const {ch,m}=await setup(t),legs=[m,ch.client.marketPda(2)];

@@ -293,6 +293,7 @@ test("discovery rechecks SOL before binary, daily and group append and again bef
   }
 });
 test("expired group attaches created slots without a deposit and settles only a complete header",async t=>{
+  t.mock.method(globalThis,"fetch",async()=>new Response(null,{status:503}));
   const dir=await mkdtemp(join(root,"keeper","test-expired-"));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const c=config({REGISTRY_FILE:join(dir,"registry.json"),MIRRORS_FILE:join(dir,"mirrors.json")});

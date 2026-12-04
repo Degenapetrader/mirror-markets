@@ -33,7 +33,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
   const c = ch.c, client = ch.client, signer = ch.signer;
   async function pool(key: PublicKey) {
     await ch.ready(key.toBase58(),true);
-    const a = await ch.market(key);
+    const a = await ch.loopMarket(key);
     if (!a) throw new Error("Missing pm-AMM market");
     return a;
   }
@@ -62,7 +62,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       }
       return {memo:action(k,e.m,why,ref,price,k==="redeem" ? price : null),finalCheck:ch.quoteCheck(pm,[e],books,[m],bookEntries)};
     }
-    const lp = await ch.lp(key);
+    const lp = await ch.loopLp(key);
     let claimSlot;
     if (lp && !lp.shares.isZero()) {
       const r = residuals(m,lp,now());
@@ -72,7 +72,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
         claimSlot = await ch.send(memo,[...ch.atas(key),await client.ix.claimLpResiduals({signer,market:key})],{finalCheck});
       }
     }
-    const b = await ch.balances(key,claimSlot);
+    const b = claimSlot===undefined ? await ch.loopBalances(key) : await ch.balances(key,claimSlot);
     if (claimSlot!==undefined && (m.resolved ? !waiting && (b.yes || b.no) : Math.min(b.yes,b.no)>=1e6)) m=await pool(key);
     if (m.resolved) {
       if (waiting) return;
@@ -100,10 +100,10 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
   }
   async function sized(e:Entry,m:MarketAccount,ref:number,aligning:boolean,correction=false,total?:number) {
     const key = new PublicKey(e.m), budget = ch.account(e.m);
-    const inv = {...await ch.balances(key), exposure:budget.exposure};
+    const inv = {...await ch.loopBalances(key), exposure:budget.exposure};
     if (fast) inv.usdc=Math.max(0,inv.usdc-ch.reservedCash());
     if (!ch.canSpend) inv.usdc=0;
-    const deposited = aligning ? (await ch.lp(key))?.collateralDeposited.toNumber() : 0;
+    const deposited = aligning ? (await ch.loopLp(key))?.collateralDeposited.toNumber() : 0;
     const reserve = deposited === c.openSeed+c.seed ? 0 : c.seed;
     const room = Math.min(c.alignMax-budget.alignedSpend, c.maxExposure-inv.exposure-reserve);
     if (correction && !aligning && total!==undefined) {
@@ -159,11 +159,12 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     if (m.resolved) { await maintain(e,m,s.price); return; }
     let live:Entry[]|null=null;
     let p;
-    try { p = await source(e); } catch (error) {
+    try { if (!s.expired) p = await source(e); } catch (error) {
       log("skip",{m:e.m,reason:message(error)}); await maintain(e,m,null); return;
     }
-    if (p.closed || s.expired) {
-      const side = resolution(p);
+    if (!p || p.closed) {
+      fast?.source(e.m,false);
+      const side = await pm.finalResult(e.pm,p);
       if (side==="manual") { await manual([e],"final without exact result"); return; }
       if (s.expired && side) {
         const ref = side === "yes" ? 1 : 0;
@@ -221,7 +222,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     if (group.endTs.toNumber() <= now()) {
       const results: ReturnType<typeof resolution>[] = Array(legs.length).fill(null);
       for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
-        results[i]=resolution(await source(e));
+        results[i]=await pm.finalResult(e.pm);
       });
       const winners = results.filter(s=>s==="yes").length;
       if (results.some(s=>!s)) {
@@ -245,7 +246,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       let funded=0, needsFunding=false;
       for (const e of legs) await guard(e.m,async()=>{
         await ch.ready(e.m,true);
-        const deposited=(await ch.lp(new PublicKey(e.m)))?.collateralDeposited.toNumber();
+        const deposited=(await ch.loopLp(new PublicKey(e.m)))?.collateralDeposited.toNumber();
         if (deposited===c.seed+c.openSeed) funded++;
         else if (deposited===c.openSeed && ch.account(e.m).deposit_infeasible &&
           await ch.depositBlocked(e.m,marketState(await pool(new PublicKey(e.m))).price)) funded++;
@@ -336,7 +337,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     }
     let funded = 0;
     for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
-      const market = new PublicKey(e.m), lp = await ch.lp(market);
+      const market = new PublicKey(e.m), lp = await ch.loopLp(market);
       if (!lp) throw new Error("Missing opening seed");
       const deposited = lp.collateralDeposited.toNumber();
       if (deposited !== c.openSeed+c.seed) {
@@ -401,8 +402,9 @@ async function run() {
     log("started",{wallet:signer.toBase58(),dryRun:c.dry});
     if (ch.stopping) return;
     fast?.start();
+    const rpcCounts:number[]=[];
     while (!ch.stopping) {
-      const start = Date.now();
+      const start = Date.now(),calls=ch.rpcCalls;
       let lowSol=false;
       try { lowSol=!await ch.refreshSol(true); } catch (error) { log("sol_balance_error",{reason:message(error)}); }
       try { await ch.claimFaucet(lowSol); } catch (error) { log("faucet_error",{reason:message(error)}); }
@@ -418,10 +420,13 @@ async function run() {
       syncBooks();
       try { await refreshMirrors(ch,pm,registry); } catch (e) { log("mirror_skip",{reason:message(e)}); }
       syncBooks();
+      await ch.batchTracked(registry.entries);
       await track(ch,pm,registry,fast);
       if (!ch.stopping) try { await topUp(ch,pm,registry); } catch (error) { log("topup_skip",{reason:message(error)}); }
       if (!ch.stopping) await sleep(Math.max(0,c.loopSecs*1000-(Date.now()-start)),undefined,{signal:signal.signal})
         .catch(e=>{ if (!signal.signal.aborted) throw e; });
+      rpcCounts.push(ch.rpcCalls-calls);
+      if (rpcCounts.length===10) log("rpc_calls",{perLoop:rpcCounts.splice(0)});
     }
   } finally { stop(); await ch.drain(); clearTimeout(deadline!); if (writer.listening) writer.close(); process.off("SIGINT",stop); process.off("SIGTERM",stop); }
 }

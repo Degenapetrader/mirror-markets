@@ -30,6 +30,27 @@ test("only a closed exact string vector with resolved UMA when supplied is final
     assert.equal(resolution(parseMarket({...m,closed:true,umaResolutionStatus:"resolved",outcomePrices:JSON.stringify(prices)})),result);
   assert.equal(resolution(parseMarket({...m,closed:true,closedTime:"2020-01-01T00:00:00Z",outcomePrices:["1","0"]})),null);
 });
+test("Dec 3 daily settlement accepts either final source and waits on conflicting winners",async t=>{
+  const pm=new Polymarket(config({})),slug="btc-updown-1d-1796230800";
+  const gamma=parseMarket({...event.markets[0],slug,closed:true,outcomes:["Up","Down"],clobTokenIds:["up-token","down-token"],
+    outcomePrices:["0","1"],umaResolutionStatus:undefined,umaResolutionStatuses:"[]"});
+  const identity={slug,cond:gamma.cond,token:gamma.token};
+  let noClob=false,noGamma=false,upWins=false;
+  pm.market=async()=>{if(noGamma) throw new Error("Gamma unavailable");return gamma;};
+  t.mock.method(globalThis,"fetch",async(url:string,init:RequestInit)=>{
+    assert.equal(url,"https://clob.polymarket.com/markets/"+gamma.cond);
+    assert.equal(init.method ?? "GET","GET");assert.ok(init.signal);
+    return noClob ? new Response(null,{status:503}) : Response.json({closed:true,condition_id:gamma.cond,
+      tokens:[{token_id:"down-token",outcome:"Down",winner:!upWins},{token_id:"up-token",outcome:"Up",winner:upWins}]});
+  });
+  const logs:string[]=[];t.mock.method(console,"log",(s:string)=>logs.push(s));
+  assert.equal(await pm.finalResult(identity),"no");
+  noGamma=true;assert.equal(await pm.finalResult(identity),"no");
+  noGamma=false;upWins=true;assert.equal(await pm.finalResult(identity),null);
+  gamma.uma="resolved";assert.equal(await pm.finalResult(identity),null);
+  assert.ok(logs.some(line=>JSON.parse(line).reason==="Gamma and CLOB settlement results disagree"));
+  noClob=true;assert.equal(await pm.finalResult(identity),"no");
+});
 test("two unanswered heartbeats terminate the socket; PONG resets the deadline",t=>{
   t.mock.timers.enable({apis:["setInterval"]});
   let pings=0, terminated=0;

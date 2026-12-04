@@ -38,17 +38,19 @@ function historyUnavailable(error:unknown) {
   return e?.code===-32011 || (typeof e?.message==="string" &&
     /\b(?:transaction history(?: search)?|searchTransactionHistory) (?:is )?(?:not available|unavailable|disabled|not enabled|not supported)\b/i.test(e.message));
 }
-async function rpcFetch(input: RequestInfo | URL, init?: RequestInit) {
+async function rpcFetch(input: RequestInfo | URL, init: RequestInit|undefined, throttled:(retry:string|null)=>void) {
   const limit=AbortSignal.timeout(20_000);
   const host=new URL(input instanceof Request ? input.url : input.toString()).host;
   let response:Response;
   try { response=await fetch(input,{...init,redirect:"error",signal:init?.signal ? AbortSignal.any([init.signal,limit]) : limit}); }
   catch { throw new Error(host); }
+  if (response.status===429) throttled(response.headers.get("retry-after"));
   if (!response.ok) throw new Error(host+" HTTP "+response.status);
   const reply=await response.clone().json().catch(()=>{throw new Error(host+" HTTP "+response.status);});
   const error=(Array.isArray(reply) ? reply.find(item=>item?.error) : reply)?.error;
   if (error) {
     const code=Number.isSafeInteger(error.code) ? error.code : undefined;
+    if (code===429) throttled(response.headers.get("retry-after"));
     const request=typeof init?.body==="string" ? JSON.parse(init.body) : undefined;
     const rejection=request?.method==="sendTransaction" && request.id===reply.id &&
       (code===-32002 || (Array.isArray(error.data?.logs) && error.data.logs.length>0));
@@ -111,6 +113,8 @@ export class Chain {
   onCashReleased?:()=>void;
   private poolHeads=new Map<string,PoolContext>();
   private contexts=new WeakMap<MarketAccount,PoolContext>();
+  private loopAccounts=new Map<string,Error|{context:PoolContext;market:MarketAccount|null;
+    lp:AccountInfo<Buffer>|null;balances:()=>{yes:number;no:number;usdc:number}}>();
   private finalizedHeight=0;
   private key: Keypair;
   private file: string;
@@ -122,15 +126,39 @@ export class Chain {
   private solFailure=0;
   private solApplied=0;
   private extraSenders:Connection[]=[];
+  rpcCalls=0;
+  private resumeRpcAt=0;
+  private probingRpc=false;
+  // A 429 empties the shared bucket. One request probes after cooldown before normal traffic resumes.
+  private fetchRpc=async(input:RequestInfo|URL,init?:RequestInit)=>{
+    const resumeAt=this.resumeRpcAt,probe=resumeAt!==0;
+    if (this.probingRpc || Date.now()<resumeAt)
+      throw new Error(new URL(input instanceof Request ? input.url : input.toString()).host+" HTTP 429");
+    if (probe) this.probingRpc=true;
+    let limited=false;
+    try {
+      this.rpcCalls++;
+      return await rpcFetch(input,init,retry=>{
+        limited=true;
+        const now=Date.now(),at=retry && /^\d+$/.test(retry) ? now+Number(retry)*1000 : Date.parse(retry ?? "");
+        this.resumeRpcAt=Math.max(this.resumeRpcAt,Number.isFinite(at) ? Math.max(at,now) : now+this.c.loopSecs*1000);
+      });
+    } finally {
+      if (probe) {
+        this.probingRpc=false;
+        if (!limited && this.resumeRpcAt===resumeAt) this.resumeRpcAt=0;
+      }
+    }
+  };
   constructor(c: Config, key: Keypair, file = join(root, "keeper", ".keeper-state.json")) {
     this.c = c; this.key = key; this.signer = key.publicKey; this.file = file;
-    this.rpc = new Connection(c.rpc, {commitment:"confirmed", disableRetryOnRateLimit:true,fetch:rpcFetch});
+    this.rpc = new Connection(c.rpc, {commitment:"confirmed", disableRetryOnRateLimit:true,fetch:this.fetchRpc});
     this.client = sdk.PmAmmClient.readOnly(this.rpc, new PublicKey(c.program), new PublicKey(c.mint));
     this.state = {wallet: this.signer.toBase58(), program:c.program, accounts:{}};
   }
   async load(verifyForPush=false) {
     if (verifyForPush || new URL(this.c.rpc).origin !== devnet) {
-      const [actual,expected] = await Promise.all([this.rpc.getGenesisHash(),new Connection(devnet,{fetch:rpcFetch,disableRetryOnRateLimit:true}).getGenesisHash()]);
+      const [actual,expected] = await Promise.all([this.rpc.getGenesisHash(),new Connection(devnet,{fetch:this.fetchRpc,disableRetryOnRateLimit:true}).getGenesisHash()]);
       if (actual !== expected) throw new Error("RPC genesis hash differs from Solana devnet");
       this.devnetVerified=true;
       if (verifyForPush) {
@@ -141,7 +169,7 @@ export class Chain {
             const url=new URL(endpoint);
             host=url.host;
             if (url.protocol!=="https:" || url.username || url.password || url.hash) throw new Error();
-            const sender=new Connection(endpoint,{fetch:rpcFetch,disableRetryOnRateLimit:true});
+            const sender=new Connection(endpoint,{fetch:this.fetchRpc,disableRetryOnRateLimit:true});
             if (await sender.getGenesisHash()!==expected) throw new Error();
             this.extraSenders.push(sender);
           } catch (error) { log("send_endpoint_dropped",{host,reason:host ? providerReason(error,endpoint) : "invalid endpoint"}); }
@@ -224,6 +252,7 @@ export class Chain {
         ...(slot !== undefined ? {confirmedSlot:Math.max(a.confirmedSlot ?? 0,slot)} : {})};
     },height);
     if (settled && slot!==undefined) {
+      this.loopAccounts.delete(m);
       if (expired) log("unobserved_confirmation",{m,signature:p.signature,reserved:success?p.cost:0});
       if (settled.fast) log("fast_trade",{m,signature:p.signature,...settled.fast,sentAt:settled.fast.sentAt ?? null,
         landingSlot:expired ? null : slot,slotsToLand:expired ? null : slot-settled.fast.triggerSlot,
@@ -296,6 +325,7 @@ export class Chain {
     options.finalCheck?.();
     if (this.stopping || this.state.accounts[m]?.pending!==pending) throw new Error("Submission reservation no longer active");
     if (this.blockhashExpired(pending.lastValidBlockHeight)) throw new Error("Waiting for fresh signing blockhash");
+    if (this.probingRpc || Date.now()<this.resumeRpcAt) throw new Error("RPC rate limit before submission");
     if ((pending.cost>0 || opens) && (!this.canSpend || this.solSlot<this.walletSlot() || Date.now()-this.solAt>this.c.staleSecs*1000))
       throw new Error("SOL balance awaiting refresh");
     if (depositPrice===undefined && options.followupPrice?.()!==undefined) throw new Error("Pool bootstrapped before deposit submission");
@@ -495,10 +525,13 @@ export class Chain {
   async market(key: PublicKey,context=this.poolContext(key.toBase58()),minSlot=0) {
     const m=key.toBase58();
     const reply=await this.rpc.getAccountInfoAndContext(key,{commitment:"confirmed",minContextSlot:Math.max(minSlot,this.confirmationSlot(m))});
-    context.slot=reply.context.slot;
-    context.hash=poolHash(reply.value?.data);
+    return this.readMarket(m,context,reply.context.slot,reply.value);
+  }
+  private readMarket(m:string,context:PoolContext,slot:number,info:AccountInfo<Buffer>|null) {
+    context.slot=slot;
+    context.hash=poolHash(info?.data);
     const current=this.observePool(m,null,context.slot,context.hash,context.generation);
-    const a=this.decode<MarketAccount>("market",reply.value);
+    const a=this.decode<MarketAccount>("market",info);
     if (a && (!a.authority.equals(this.signer) || !a.collateralMint.equals(this.client.collateralMint)))
       throw new Error("Market authority or collateral mismatch");
     if (a) {
@@ -506,6 +539,56 @@ export class Chain {
       if (current) this.onMarket?.(m,a,context.slot);
     }
     return a;
+  }
+  async batchTracked(entries:Entry[]) {
+    this.loopAccounts.clear();
+    const cashAta=getAssociatedTokenAddressSync(this.client.collateralMint,this.signer);
+    const markets=[];
+    for (const e of entries) if (e.status==="tracking" || e.status==="aligning") {
+      try {
+        const key=new PublicKey(e.m),yes=this.client.yesMint(key),no=this.client.noMint(key);
+        markets.push({m:e.m,yes,no,keys:[key,this.client.lpPosition(key,this.signer),
+          getAssociatedTokenAddressSync(yes,this.signer),getAssociatedTokenAddressSync(no,this.signer)]});
+      } catch (error) {this.loopAccounts.set(e.m,new Error(message(error)));}
+    }
+    // Keep each market, LP position and inventory in one context. The cash ATA is shared within the batch.
+    const perBatch=Math.floor((100-1)/4);
+    for (let start=0;start<markets.length;start+=perBatch) {
+      if (this.stopping) break;
+      const batch=markets.slice(start,start+perBatch),contexts=batch.map(b=>this.poolContext(b.m));
+      try {
+        const minContextSlot=Math.max(this.walletSlot(),...contexts.map(c=>c.slot));
+        const keys=[cashAta,...batch.flatMap(b=>b.keys)];
+        const {context:{slot},value}=await this.rpc.getMultipleAccountsInfoAndContext(keys,{commitment:"confirmed",minContextSlot});
+        if (slot<minContextSlot || value.length!==keys.length) throw new Error("Incomplete or stale RPC batch");
+        for (const [i,b] of batch.entries()) try {
+          const j=1+i*4,context=contexts[i],market=this.readMarket(b.m,context,slot,value[j]);
+          const balances=()=>({yes:this.tokenAmount(b.keys[2],b.yes,value[j+2]),no:this.tokenAmount(b.keys[3],b.no,value[j+3]),
+            usdc:this.tokenAmount(cashAta,this.client.collateralMint,value[0])});
+          this.loopAccounts.set(b.m,{context,market,lp:value[j+1],balances});
+          try {this.onBalances?.(b.m,balances(),slot);} catch (error) {log("skip",{m:b.m,reason:message(error)});}
+        } catch (error) {this.loopAccounts.set(b.m,new Error(message(error)));}
+      } catch (error) {for (const b of batch) this.loopAccounts.set(b.m,new Error(message(error)));}
+    }
+  }
+  private loopAccount(key:PublicKey,minSlot:number) {
+    const batch=this.loopAccounts.get(key.toBase58());
+    if (batch instanceof Error) throw batch;
+    return batch && batch.context.slot>=minSlot ? batch : undefined;
+  }
+  async loopMarket(key:PublicKey) {
+    const m=key.toBase58(),head=this.poolContext(m),minSlot=Math.max(head.slot,this.confirmationSlot(m));
+    const batch=this.loopAccount(key,minSlot);
+    if (batch && batch.context.generation>=(head.lostAtGeneration ?? 0) && batch.context.hash===head.hash) return batch.market;
+    return this.market(key,head,minSlot);
+  }
+  async loopLp(key:PublicKey) {
+    const batch=this.loopAccount(key,this.confirmationSlot(key.toBase58()));
+    return batch ? this.decode<LpPositionAccount>("lpPosition",batch.lp) : this.lp(key);
+  }
+  async loopBalances(key:PublicKey) {
+    const batch=this.loopAccount(key,this.walletSlot());
+    return batch ? batch.balances() : this.balances(key,this.walletSlot() || undefined);
   }
   async fundingSnapshot(keys:PublicKey[],destination?:PublicKey) {
     const accounts=destination ? [...keys,this.client.lpPosition(destination,this.signer)] : keys;
@@ -538,16 +621,17 @@ export class Chain {
     const mints = [this.client.yesMint(m), this.client.noMint(m), this.client.collateralMint];
     const atas = mints.map(mint => getAssociatedTokenAddressSync(mint,this.signer));
     const reply = await this.rpc.getMultipleAccountsInfoAndContext(atas,{commitment:"confirmed",minContextSlot});
-    const [yes,no,usdc] = reply.value.map((info,i) => {
-      if (!info) return 0;
-      const a = unpackAccount(atas[i],info);
-      if (!a.mint.equals(mints[i]) || !a.owner.equals(this.signer) || a.amount > BigInt(Number.MAX_SAFE_INTEGER))
-        throw new Error("Unexpected token account");
-      return Number(a.amount);
-    });
+    const [yes,no,usdc] = reply.value.map((info,i) => this.tokenAmount(atas[i],mints[i],info));
     const balances={yes,no,usdc};
     this.onBalances?.(m.toBase58(),balances,reply.context.slot);
     return balances;
+  }
+  private tokenAmount(ata:PublicKey,mint:PublicKey,info:AccountInfo<Buffer>|null) {
+    if (!info) return 0;
+    const a=unpackAccount(ata,info);
+    if (!a.mint.equals(mint) || !a.owner.equals(this.signer) || a.amount>BigInt(Number.MAX_SAFE_INTEGER))
+      throw new Error("Unexpected token account");
+    return Number(a.amount);
   }
   async freeCash() {
     const accounts=Object.values(this.state.accounts), mint=this.client.collateralMint;

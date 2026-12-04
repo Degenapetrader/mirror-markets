@@ -48,7 +48,7 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
         const next=Math.min(c.targetLiquidity,...deposits.filter(n=>n>least));
         const room=Math.min(...rooms.filter((_,j)=>deposits[j]===least));
         const amount=Math.min(next-least,c.topupChunk,room,Math.floor((freeCash-c.reserve)/tied));
-        return amount>=1000 ? {i,least,amount,eligible} : null;
+        return amount>=1000 ? {i,least,amount,tied,eligible} : null;
       }
       const choice=select(totals,cash);
       if (!choice) continue;
@@ -76,7 +76,7 @@ export async function topUp(ch:Chain,pm:Polymarket,registry:Registry) {
       const memo=await check(pools);
       const ix=await ch.client.ix.depositLiquidity({signer:ch.signer,market,amount});
       submitting=true;
-      await ch.send(memo,[ix],{cost:amount,keepCash:c.reserve,expectedDeposit:least+amount,followupPrice:()=>price,validUntil,finalCheck:()=>finalCheck(),prepareDepositMemo:async()=>{
+      await ch.send(memo,[ix],{cost:amount,keepCash:c.reserve+amount*(choice.tied-1),expectedDeposit:least+amount,followupPrice:()=>price,validUntil,finalCheck:()=>finalCheck(),prepareDepositMemo:async()=>{
         if (legs.some(leg=>registry.entries.find(entry=>entry.m===leg.m)?.status!=="tracking"))
           throw new Error("Top-up leg is no longer tracking");
         const {markets,positions}=await ch.liquiditySnapshot(keys);

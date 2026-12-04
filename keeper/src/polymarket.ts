@@ -2,8 +2,6 @@ import WebSocket from "ws";
 import type { Config } from "./config.ts";
 import { log } from "./chain.ts";
 
-class RequestFailed extends Error {}
-
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected JSON object");
   return value as Record<string, unknown>;
@@ -42,11 +40,6 @@ function exactSide(m:PMMarket) {
   const [a,b]=m.prices;
   if (m.prices.length!==2 || !((a==="1" && b==="0") || (a==="0" && b==="1"))) return null;
   return m.prices[m.yes]==="1" ? "yes" : "no";
-}
-export function resolution(m: PMMarket) {
-  if (!m.closed || m.uma !== "resolved" || m.prices.length !== 2 ||
-      !m.prices.every(p=>typeof p==="string" && /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(p))) return null;
-  return exactSide(m) ?? "manual";
 }
 export function parseEvent(raw: unknown) {
   const e = object(raw);
@@ -182,8 +175,8 @@ export class Polymarket {
   private async get(url: string,timeoutMs=Math.ceil(this.c.loopSecs*1000)) {
     const host=new URL(url).host;
     const r = await fetch(url, {signal: AbortSignal.timeout(timeoutMs), redirect: "error"})
-      .catch(()=>{throw new RequestFailed(host);});
-    if (!r.ok) throw new RequestFailed(host+" HTTP "+r.status);
+      .catch(()=>{throw new Error(host);});
+    if (!r.ok) throw new Error(host+" HTTP "+r.status);
     return r.json().catch(()=>{throw new Error(host+" HTTP "+r.status);});
   }
   async market(slug: string) {
@@ -195,40 +188,33 @@ export class Polymarket {
     if (m.slug !== slug) throw new Error("Gamma market slug mismatch");
     return m;
   }
-  async finalResult(identity:{slug:string;cond:string;token:string},market?:PMMarket) {
+  async finalResult(identity:{slug:string;cond:string;token:string}) {
     const {slug,cond,token}=identity;
-    if (!market) {
-      try { market=await this.market(slug); }
-      catch (error) {
-        log("settlement_source_error",{slug,source:"Gamma",reason:error instanceof RequestFailed ? error.message : "Invalid Gamma market response"});
-        if (!(error instanceof RequestFailed)) return null;
-      }
-    }
-    if (market && (market.slug!==slug || market.cond!==cond || market.token!==token)) {
-      log("skip",{slug,reason:"Gamma settlement identity differs from registry"});return null;
-    }
-    if (market?.uma!=null && market.uma!=="" && market.uma!=="resolved") {
-      log("skip",{slug,reason:"Waiting for UMA resolution"});return null;
-    }
-    const gamma=market ? resolution(market) : null;
+    const wait=(reason:string)=>{log("skip",{slug,reason});return null;};
+    let market:PMMarket;
+    try { market=await this.market(slug); }
+    catch {return wait("Gamma market request or parsing failed");}
+    if (market.slug!==slug || market.cond!==cond || market.token!==token) return wait("Gamma settlement identity differs from registry");
+    if (!market.closed) return wait("Gamma market is open");
+    if (market.uma!=null && market.uma!=="" && market.uma!=="resolved") return wait("Waiting for UMA resolution");
+    const gamma=exactSide(market);
+    if (!gamma) return wait("Gamma settlement needs an exact 1/0 string pair");
     let raw:unknown;
     try { raw=await this.get("https://clob.polymarket.com/markets/"+encodeURIComponent(cond),Math.min(20_000,Math.ceil(this.c.loopSecs*1000))); }
-    catch (error) {log("settlement_source_error",{slug,source:"CLOB",reason:String(error)});return gamma;}
+    catch (error) {return wait(String(error));}
     try {
-      const clob=object(raw),tokens=list(clob.tokens).map(object);
-      if (clob.condition_id!==cond || typeof clob.closed!=="boolean" || tokens.length!==2 ||
-          new Set(tokens.map(t=>str(t.token_id))).size!==2 || !tokens.some(t=>t.token_id===token) ||
-          !tokens.every(t=>typeof t.winner==="boolean")) throw new Error("Invalid CLOB settlement identity or tokens");
+      const clob=object(raw);
+      if (clob.condition_id!==cond || !Array.isArray(clob.tokens) || clob.tokens.length!==2)
+        return wait("Invalid CLOB condition or token list");
+      const tokens=clob.tokens.map(object);
+      if (new Set(tokens.map(t=>str(t.token_id))).size!==2 || !tokens.some(t=>t.token_id===token) ||
+          !tokens.every(t=>typeof t.winner==="boolean")) return wait("Invalid CLOB token identities or winner flags");
+      if (clob.closed!==true) return wait("Waiting for CLOB condition to close");
       const winners=tokens.filter(t=>t.winner===true);
-      if (winners.length>1) throw new Error("Multiple CLOB winners");
-      const side=clob.closed && winners.length===1 ? (winners[0].token_id===token ? "yes" : "no") : null;
-      const reported=market?.closed ? exactSide(market) : null;
-      if (market && ((clob.closed!==market.closed && (gamma || side)) ||
-          (side && (gamma==="manual" || (reported && side!==reported))))) {
-        log("skip",{slug,reason:"Gamma and CLOB settlement results disagree"});return null;
-      }
-      return market?.uma==="resolved" ? gamma : side;
-    } catch {log("skip",{slug,reason:"Invalid CLOB settlement data"});return null;}
+      if (winners.length!==1) return wait("CLOB condition needs exactly one winning token");
+      const side=winners[0].token_id===token ? "yes" : "no";
+      return side===gamma ? gamma : wait("Gamma and CLOB settlement results disagree");
+    } catch {return wait("Invalid CLOB settlement data");}
   }
   async event(slug: string) {
     const e = parseEvent(await this.get("https://gamma-api.polymarket.com/events/slug/" + encodeURIComponent(slug)));

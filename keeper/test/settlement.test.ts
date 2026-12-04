@@ -72,7 +72,7 @@ test("slow claims and redeems validate the signed pool and book and can proceed 
   await track(ch,pm,r);assert.equal(ch.account(m).exposure,1_100_000);
   assert.equal(r.entries[0].status,"settled");await ch.drain();
 });
-test("closed ambiguous binary goes manual, exact final binary settles, claims residuals then winnings",async t=>{
+test("closed ambiguous binary waits, agreed final binary settles, claims residuals then winnings",async t=>{
   let clobFinal=false;
   t.mock.method(globalThis,"fetch",async(url:string)=>clobFinal && url.endsWith("/markets/exact") ?
     Response.json({condition_id:"exact",closed:true,tokens:[{token_id:"exact",winner:false},{token_id:"other",winner:true}]}) :
@@ -113,7 +113,7 @@ test("closed ambiguous binary goes manual, exact final binary settles, claims re
   assert.deepEqual(decisions,["claim accrued LP outcomes","redeem matched YES and NO"]);
   decisions.length=0; ch.balances=finalBalances; ch.send=finalSend; ch.client.fetchLpPosition=finalLp;
   sources[0].uma="resolved";sources[1].uma=undefined;clobFinal=true;await track(ch,pm,r);
-  assert.deepEqual(r.entries.map(e=>e.status),["manual","settled"]);
+  assert.deepEqual(r.entries.map(e=>e.status),["tracking","settled"]);
   assert.deepEqual(decisions,["final Polymarket result","claim accrued LP outcomes","redeem settled outcomes"]);
   assert.equal(payout,0);
   // During an outage, a worthwhile pair still redeems, but dust residuals/pairs do not.

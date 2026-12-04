@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { heartbeat, dailySlugs, parseEvent, parseMarket, resolution, parseBook, quality, updateBooks, Polymarket, type Price } from "../src/polymarket.ts";
+import { heartbeat, dailySlugs, parseEvent, parseMarket, parseBook, quality, updateBooks, Polymarket, type Price } from "../src/polymarket.ts";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
 import https from "node:https";
@@ -13,24 +13,26 @@ test("Gamma JSON strings and arrays preserve YES token, condition and group labe
   const e = parseEvent(event);
   assert.equal(e.markets[0].label,"Team A"); assert.deepEqual(e.markets[0].events,[e.slug]);
   assert.equal(e.markets[0].cond,"fixture-cond-a"); assert.equal(e.markets[0].negRisk,true);
-  assert.equal(e.markets[1].token,"202"); assert.equal(resolution(e.markets[1]),"yes");
+  assert.equal(e.markets[1].token,"202");
   const up = parseMarket({...event.markets[0],outcomes:["Down","Up"],closed:true,umaResolutionStatus:"resolved",outcomePrices:["1","0"]});
-  assert.equal(up.token,"102"); assert.equal(resolution(up),"no");
+  assert.equal(up.token,"102");
 });
-test("only a closed exact string vector with resolved UMA when supplied is final",()=>{
-  const m = event.markets[0];
-  for (const prices of [undefined,"invalid",{},[],[1,0],["bad","0"],["1","0","0"]])
-    assert.equal(resolution(parseMarket({...m,closed:true,umaResolutionStatus:"resolved",outcomePrices:prices})),null);
-  for (const prices of [["0.5","0.5"],["1.0","0"],["0","0"]])
-    assert.equal(resolution(parseMarket({...m,closed:true,umaResolutionStatus:"resolved",outcomePrices:prices})),"manual");
-  for (const uma of ["proposed","disputed","",null]) assert.equal(resolution(parseMarket({...m,closed:true,
-    outcomePrices:["1","0"],umaResolutionStatus:uma})),null);
-  assert.equal(resolution(parseMarket({...m,outcomePrices:["1","0"]})),null);
-  for (const [prices,result] of [[["1","0"],"yes"],[["0","1"],"no"]] as const)
-    assert.equal(resolution(parseMarket({...m,closed:true,umaResolutionStatus:"resolved",outcomePrices:JSON.stringify(prices)})),result);
-  assert.equal(resolution(parseMarket({...m,closed:true,closedTime:"2020-01-01T00:00:00Z",outcomePrices:["1","0"]})),null);
+test("a CLOB winner requires a matching closed Gamma identity and an exact pair of price strings",async t=>{
+  const raw={...event.markets[0],closed:true,outcomes:["Down","Up"],outcomePrices:["0","1"]};
+  const pm=new Polymarket(config({})),identity=parseMarket(raw);
+  let response=raw;
+  pm.market=async()=>parseMarket(response);
+  t.mock.method(globalThis,"fetch",async()=>Response.json({closed:true,condition_id:identity.cond,
+    tokens:[{token_id:"101",winner:false},{token_id:"102",winner:true}]}));
+  assert.equal(await pm.finalResult(identity),"yes");
+  for (const prices of [undefined,"invalid",{},[],[0,1],["0",1],["0"],["0","1","0"],["0","1.0"],["0.5","0.5"],["0","0"]]) {
+    response={...raw,outcomePrices:prices};assert.equal(await pm.finalResult(identity),null);
+  }
+  for (const change of [{closed:false},{slug:"other"},{conditionId:"other"},{clobTokenIds:["101","other"]}]) {
+    response={...raw,...change};assert.equal(await pm.finalResult(identity),null);
+  }
 });
-test("Dec 3 daily settlement accepts either final source and waits on conflicting winners",async t=>{
+test("Dec 3 daily settles Down only when Gamma and CLOB agree in the same check",async t=>{
   const pm=new Polymarket(config({})),slug="btc-updown-1d-1796230800";
   const raw={...event.markets[0],slug,closed:true,outcomes:["Up","Down"],clobTokenIds:["up-token","down-token"],
     outcomePrices:["0","1"],umaResolutionStatus:undefined,umaResolutionStatuses:"[]"};
@@ -46,25 +48,28 @@ test("Dec 3 daily settlement accepts either final source and waits on conflictin
   });
   const logs:string[]=[];t.mock.method(console,"log",(s:string)=>logs.push(s));
   assert.equal(await pm.finalResult(identity),"no");
-  noGamma=true;assert.equal(await pm.finalResult(identity),"no");
+  noGamma=true;assert.equal(await pm.finalResult(identity),null);
   noGamma=false;upWins=true;assert.equal(await pm.finalResult(identity),null);
   gamma.uma="resolved";assert.equal(await pm.finalResult(identity),null);
   assert.ok(logs.some(line=>JSON.parse(line).reason==="Gamma and CLOB settlement results disagree"));
-  noClob=true;assert.equal(await pm.finalResult(identity),"no");
+  noClob=true;assert.equal(await pm.finalResult(identity),null);
+  upWins=false;assert.equal(await pm.finalResult(identity),null);
+  noClob=false;assert.equal(await pm.finalResult(identity),"no");
 });
 test("a CLOB winner cannot override a supplied non-resolved UMA status",async t=>{
   const pm=new Polymarket(config({})),m=parseMarket({...event.markets[0],closed:true,outcomePrices:["1","0"]});
+  pm.market=async()=>m;
   t.mock.method(globalThis,"fetch",async()=>Response.json({closed:true,condition_id:m.cond,
     tokens:m.tokens.map(token_id=>({token_id,winner:token_id===m.token}))}));
   for (const uma of ["proposed","disputed","unexpected",false]) {
-    m.uma=uma;assert.equal(await pm.finalResult(m,m),null);
+    m.uma=uma;assert.equal(await pm.finalResult(m),null);
   }
   for (const uma of ["",null,undefined]) {
-    m.uma=uma;assert.equal(await pm.finalResult(m,m),"yes");
+    m.uma=uma;assert.equal(await pm.finalResult(m),"yes");
   }
-  m.uma="resolved";m.prices=[];assert.equal(await pm.finalResult(m,m),null);
+  m.uma="resolved";m.prices=[];assert.equal(await pm.finalResult(m),null);
 });
-test("Gamma transport failures allow CLOB fallback, but malformed Gamma responses wait",async t=>{
+test("failed and malformed Gamma responses wait, and a null question uses the slug",async t=>{
   const pm=new Polymarket(config({})),raw={...event.markets[0],closed:true,question:null,groupItemTitle:null,
     umaResolutionStatus:undefined,outcomePrices:["1","0"]},identity={slug:raw.slug,token:"101",cond:raw.conditionId};
   let response:Response|null=null,calls=0;
@@ -73,13 +78,29 @@ test("Gamma transport failures allow CLOB fallback, but malformed Gamma response
     calls++;return Response.json({condition_id:identity.cond,closed:true,
       tokens:[{token_id:"101",winner:true},{token_id:"102",winner:false}]});
   });
-  assert.equal(await pm.finalResult(identity),"yes");assert.equal(calls,1);
+  assert.equal(await pm.finalResult(identity),null);assert.equal(calls,0);
   for (response of [new Response("{"),Response.json({...raw,clobTokenIds:[]}),Response.json({...raw,closed:"yes"})]) {
-    assert.equal(await pm.finalResult(identity),null);assert.equal(calls,1);
+    assert.equal(await pm.finalResult(identity),null);assert.equal(calls,0);
   }
   response=Response.json(raw);
   assert.equal((await pm.market(raw.slug)).label,raw.slug);
-  response=Response.json(raw);assert.equal(await pm.finalResult(identity),"yes");assert.equal(calls,2);
+  response=Response.json(raw);assert.equal(await pm.finalResult(identity),"yes");assert.equal(calls,1);
+});
+test("resolved Gamma prices wait unless the matching closed CLOB condition has exactly one winner",async t=>{
+  const pm=new Polymarket(config({})),m=parseMarket({...event.markets[0],closed:true,outcomePrices:'["1","0"]',umaResolutionStatus:"resolved"});
+  pm.market=async()=>m;
+  const yes={token_id:m.token,winner:true},no={token_id:"102",winner:false};
+  const valid={closed:true,condition_id:m.cond,tokens:[yes,no]};
+  let clob:unknown=valid;
+  t.mock.method(globalThis,"fetch",async()=>Response.json(clob));
+  const logs:string[]=[];t.mock.method(console,"log",(line:string)=>logs.push(line));
+  for (const change of [{closed:false},{condition_id:"other"},{tokens:[yes]},{tokens:[yes,yes]},
+    {tokens:[no,{token_id:"other",winner:true}]},{tokens:[yes,{...no,winner:"false"}]},
+    {tokens:[yes,{...no,winner:true}]},{tokens:[{...yes,winner:false},no]}]) {
+    clob={...valid,...change};logs.length=0;assert.equal(await pm.finalResult(m),null);
+    assert.ok(logs.some(line=>JSON.parse(line).reason));
+  }
+  clob=valid;assert.equal(await pm.finalResult(m),"yes");
 });
 test("two unanswered heartbeats terminate the socket; PONG resets the deadline",t=>{
   t.mock.timers.enable({apis:["setInterval"]});

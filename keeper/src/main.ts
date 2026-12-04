@@ -9,7 +9,7 @@ import { Chain, log, message } from "./chain.ts";
 import { config, root } from "./config.ts";
 import { action, type Entry } from "./memo.ts";
 import { refreshMirrors } from "./mirror.ts";
-import { Polymarket, quality, resolution, type Price } from "./polymarket.ts";
+import { Polymarket, quality, type Price } from "./polymarket.ts";
 import { Registry, atomicJson, readJson } from "./registry.ts";
 import { topUp } from "./cash.ts";
 import { sizeTrade } from "./sizing.ts";
@@ -174,9 +174,8 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     }
     if (!p || p.closed) {
       fast?.source(e.m,false);
-      const side = await pm.finalResult(e.pm,p);
-      if (side==="manual") { await manual([e],"final without exact result"); return; }
-      if (s.expired && side) {
+      const side = s.expired ? await pm.finalResult(e.pm) : null;
+      if (side) {
         const ref = side === "yes" ? 1 : 0;
         await ch.send(action("settle",e.m,"final Polymarket result",ref,s.price,ref),
           [await client.ix.resolveMarket({signer,market:key,side})]);
@@ -230,7 +229,7 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
       await cascade(group.winningLeg); return;
     }
     if (group.endTs.toNumber() <= now()) {
-      const results: ReturnType<typeof resolution>[] = Array(legs.length).fill(null);
+      const results: Awaited<ReturnType<Polymarket["finalResult"]>>[] = Array(legs.length).fill(null);
       for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
         results[i]=await pm.finalResult(e.pm);
       });
@@ -240,7 +239,6 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
         for (const e of legs) await guard(e.m,async()=>maintain(e,await pool(new PublicKey(e.m)),null,true));
         return;
       }
-      if (results.includes("manual")) return manual(legs,"final group outcome without exact result");
       if (winners !== 1) return manual(legs,"group requires exactly one YES winner");
       const winner = results.indexOf("yes"), e = legs[winner], m = await pool(new PublicKey(e.m));
       const latest=await ch.group(key,ch.confirmationSlot(g,...legs.map(leg=>leg.m)));
@@ -328,14 +326,15 @@ export async function track(ch: Chain, pm: Polymarket, registry: Registry, fast?
     async function bestCorrection(prices:Price[],preparing=false) {
       const total=sum();
       if (total===undefined || Math.abs(total-1)*100<=c.band+0.5 || (aligning && !individual(prices))) return -1;
-      let best=-1, improvement=0;
+      let best=-1, improvement=0, checked=0;
       for (const [i,e] of legs.entries()) await guard(e.m,async()=>{
         const t=(await sized(e,markets[i]!,prices[i].mid,aligning,true,total,preparing)).trade;
+        checked++;
         if (!t) return;
         const gain=Math.abs(total-1)-Math.abs(total-1+t.quote.priceAfter-t.pool);
         if (gain>improvement) {best=i; improvement=gain;}
       });
-      return best;
+      return preparing && checked!==legs.length ? -1 : best;
     }
     if (!aligning || !fundingGate(refs.targets)) {
       const best=await bestCorrection(refs.targets);

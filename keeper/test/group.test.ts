@@ -291,6 +291,15 @@ test("real SDK packets with mocked reads and execution open, align, fund and cas
   const oldBalances=ch.balances;
   ch.balances=async()=>({yes:1e6,no:0,usdc:200e6});
   const beforeFree=calls.length, spend=r.entries.map(e=>ch.account(e.m).exposure);
+  const correctionBalances=ch.balances,previewInventory=ch.loopBalances;
+  ch.loopBalances=correctionBalances;
+  let siblingFailures=0;
+  ch.balances=async key=>{
+    if (key.toBase58()===r.entries[1].m) {siblingFailures++;throw new Error("fresh sibling balance unavailable");}
+    return correctionBalances(key);
+  };
+  await track(ch,pm,r);assert.ok(siblingFailures>0);assert.equal(calls.length,beforeFree);
+  ch.balances=correctionBalances;ch.loopBalances=previewInventory;
   await track(ch,pm,r); ch.balances=oldBalances;
   assert.equal(calls.length,beforeFree+1); assert.equal(calls.at(-1)!.m,r.entries[0].m);
   assert.ok(calls.at(-1)!.after!>=.7 && calls.at(-1)!.after!<.706);

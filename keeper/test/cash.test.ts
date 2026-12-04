@@ -51,8 +51,10 @@ test("faucet thresholds, dry run, persisted cooldown and both forms of Retry-Aft
   at+=2*3600000;await ch.claimFaucet();assert.equal(requests,3);
 });
 
-test("top-ups preserve cash and exposure caps, prioritize current dailies and balance the whole group",async()=>{
-  const c=config({}), ch=new Chain(c,Keypair.generate()), pm=new Polymarket(c), registry=new Registry("",true);
+test("top-ups preserve cash and exposure caps, prioritize current dailies and balance the whole group",async t=>{
+  const dir=await mkdtemp(join(root,"keeper","test-topup-"));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,"journal.json"),c=config({}),ch=new Chain(c,Keypair.generate(),file),pm=new Polymarket(c),registry=new Registry("",true);
+  const submit=ch.send.bind(ch);
   const [daily,next]=dailySlugs("BTC"), group=ch.client.groupPda(1);
   const slugs=["leg-a","leg-b","binary",next,daily], keys=slugs.map((_,i)=>ch.client.marketPda(i));
   registry.entries=slugs.map((slug,i)=>({v:1,k:"mirror",m:keys[i].toBase58(),label:slug,status:"tracking",
@@ -81,7 +83,8 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
     assert.equal(prepared.ref,i<2?.55:.5);
     assert.equal(prepared.why,i<2?"top up liquidity, normalized target 0.5000":"top up liquidity");
     assert.equal(opts!.expectedDeposit,totals[i]+amount);
-    assert.equal(opts!.keepCash,c.reserve);
+    const otherTied=i<2 && totals[1-i]===totals[i] && blockedLeg!==1-i && extremeLeg!==1-i;
+    assert.equal(opts!.keepCash,c.reserve+(otherTied ? amount : 0));
     actions.push(slugs[i]);totals[i]+=amount;exposure[i]+=amount;cash-=amount;return 55;
   };
   await topUp(ch,pm,registry); assert.deepEqual(actions,[daily]);assert.equal(totals[4],120e6);
@@ -113,4 +116,18 @@ test("top-ups preserve cash and exposure caps, prioritize current dailies and ba
     const before:number=actions.length;await topUp(ch,pm,registry);
     assert.equal(prepares,1,change);assert.equal(actions.length,before,change);
   }
+  // Both legs tie at selection. One raw unit leaves the wallet before the serialized reservation.
+  totals[0]=totals[1]=100e6;cash=c.reserve+2*c.topupChunk;blockedLeg=-1;
+  await writeFile(file,JSON.stringify({wallet:ch.signer.toBase58(),program:c.program,
+    accounts:Object.fromEntries(registry.entries.map(e=>[e.m,ch.account(e.m)]))}));
+  await ch.load();ch.send=submit;
+  ch.rpc.getBalanceAndContext=async()=>({context:{slot:10},value:1e9});
+  ch.rpc.getLatestBlockhashAndContext=async()=>({context:{slot:10},value:{blockhash:ch.client.marketPda(10).toBase58(),lastValidBlockHeight:100}});
+  let simulated=0,broadcasts=0;
+  ch.rpc.simulateTransaction=async()=>{simulated++;cash--;return {context:{slot:10},value:{err:null,logs:[]}};};
+  ch.rpc.sendRawTransaction=async()=>{broadcasts++;throw new Error("overspent group cash");};
+  const logs:string[]=[];t.mock.method(console,"log",(line:string)=>logs.push(line));
+  await topUp(ch,pm,registry);
+  assert.equal(simulated,1);assert.equal(broadcasts,0);assert.equal(ch.reservedCash(),0);
+  assert.ok(logs.some(line=>JSON.parse(line).reason==="Wallet cash exhausted"));
 });

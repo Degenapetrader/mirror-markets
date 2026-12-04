@@ -38,16 +38,18 @@ test("Dec 3 daily settles Down only when Gamma and CLOB agree in the same check"
     outcomePrices:["0","1"],umaResolutionStatus:undefined,umaResolutionStatuses:"[]"};
   const gamma=parseMarket(raw);
   const identity={slug,cond:gamma.cond,token:gamma.token};
-  let noClob=false,noGamma=false,upWins=false;
+  let noClob=false,noGamma=false,upWins=false,downToken="down-token";
   t.mock.method(globalThis,"fetch",async(url:string,init:RequestInit)=>{
     if (url.includes("gamma-api.")) return noGamma ? new Response(null,{status:503}) : Response.json({...raw,umaResolutionStatus:gamma.uma});
     assert.equal(url,"https://clob.polymarket.com/markets/"+gamma.cond);
     assert.equal(init.method ?? "GET","GET");assert.ok(init.signal);
     return noClob ? new Response(null,{status:503}) : Response.json({closed:true,condition_id:gamma.cond,
-      tokens:[{token_id:"down-token",outcome:"Down",winner:!upWins},{token_id:"up-token",outcome:"Up",winner:upWins}]});
+      tokens:[{token_id:downToken,outcome:"Down",winner:!upWins},{token_id:"up-token",outcome:"Up",winner:upWins}]});
   });
   const logs:string[]=[];t.mock.method(console,"log",(s:string)=>logs.push(s));
   assert.equal(await pm.finalResult(identity),"no");
+  downToken="different-down-token";assert.equal(await pm.finalResult(identity),null);
+  downToken="down-token";
   noGamma=true;assert.equal(await pm.finalResult(identity),null);
   noGamma=false;upWins=true;assert.equal(await pm.finalResult(identity),null);
   gamma.uma="resolved";assert.equal(await pm.finalResult(identity),null);
@@ -61,10 +63,10 @@ test("a CLOB winner cannot override a supplied non-resolved UMA status",async t=
   pm.market=async()=>m;
   t.mock.method(globalThis,"fetch",async()=>Response.json({closed:true,condition_id:m.cond,
     tokens:m.tokens.map(token_id=>({token_id,winner:token_id===m.token}))}));
-  for (const uma of ["proposed","disputed","unexpected",false]) {
+  for (const uma of ["proposed","disputed","unexpected",false,null,""]) {
     m.uma=uma;assert.equal(await pm.finalResult(m),null);
   }
-  for (const uma of ["",null,undefined]) {
+  for (const uma of [undefined,"resolved"]) {
     m.uma=uma;assert.equal(await pm.finalResult(m),"yes");
   }
   m.uma="resolved";m.prices=[];assert.equal(await pm.finalResult(m),null);

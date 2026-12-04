@@ -552,6 +552,17 @@ test("confirmed and finalized failures waive the debit on send polling and recon
     assert.equal(ch.reservedCash(),0);assert.equal(ch.account(buy.m).exposure,0);
   }
 });
+test("balance replies must match the requested account count before decoding",async t=>{
+  const {ch,m}=await setup(t);
+  let count=2,decoded=0,published=0;
+  ch.rpc.getMultipleAccountsInfoAndContext=async()=>({context:{slot:55},value:Array(count).fill(null)});
+  ch["tokenAmount"]=()=>{decoded++;return 0;};
+  ch.onBalances=()=>{published++;};
+  for (count of [2,4]) await assert.rejects(ch.balances(m),/Unexpected balance account count/);
+  assert.equal(decoded,0);assert.equal(published,0);
+  count=3;assert.deepEqual(await ch.balances(m),{yes:0,no:0,usdc:0});
+  assert.equal(decoded,3);assert.equal(published,1);
+});
 test("confirmation backs off on 429, credits once and pins balance reads to confirmation",async t=>{
   const {ch,m,buy,ixs}=await setup(t); let polls=0;
   ch.rpc.getBlockHeight=async()=>50;

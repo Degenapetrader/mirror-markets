@@ -196,7 +196,7 @@ export class Polymarket {
     catch {return wait("Gamma market request or parsing failed");}
     if (market.slug!==slug || market.cond!==cond || market.token!==token) return wait("Gamma settlement identity differs from registry");
     if (!market.closed) return wait("Gamma market is open");
-    if (market.uma!=null && market.uma!=="" && market.uma!=="resolved") return wait("Waiting for UMA resolution");
+    if (market.uma!==undefined && market.uma!=="resolved") return wait("Waiting for UMA resolution");
     const gamma=exactSide(market);
     if (!gamma) return wait("Gamma settlement needs an exact 1/0 string pair");
     let raw:unknown;
@@ -212,8 +212,8 @@ export class Polymarket {
       if (clob.closed!==true) return wait("Waiting for CLOB condition to close");
       const winners=tokens.filter(t=>t.winner===true);
       if (winners.length!==1) return wait("CLOB condition needs exactly one winning token");
-      const side=winners[0].token_id===token ? "yes" : "no";
-      return side===gamma ? gamma : wait("Gamma and CLOB settlement results disagree");
+      const winningToken=market.tokens[market.prices.indexOf("1")];
+      return winners[0].token_id===winningToken ? gamma : wait("Gamma and CLOB settlement results disagree");
     } catch {return wait("Invalid CLOB settlement data");}
   }
   async event(slug: string) {

@@ -626,6 +626,7 @@ export class Chain {
     const mints = [this.client.yesMint(m), this.client.noMint(m), this.client.collateralMint];
     const atas = mints.map(mint => getAssociatedTokenAddressSync(mint,this.signer));
     const reply = await this.rpc.getMultipleAccountsInfoAndContext(atas,{commitment:"confirmed",minContextSlot});
+    if (reply.value.length!==atas.length) throw new Error("Unexpected balance account count");
     const [yes,no,usdc] = reply.value.map((info,i) => this.tokenAmount(atas[i],mints[i],info));
     const balances={yes,no,usdc};
     this.onBalances?.(m.toBase58(),balances,reply.context.slot);
